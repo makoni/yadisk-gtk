@@ -18,6 +18,8 @@ pub enum OAuthFlowError {
     Io(#[from] std::io::Error),
     #[error("portal open-uri failed: {0}")]
     Portal(#[from] ashpd::Error),
+    #[error("invalid authorization URI: {0}")]
+    InvalidUri(String),
     #[error("authorization code missing in redirect")]
     MissingCode,
     #[error("authorization timed out")]
@@ -161,8 +163,13 @@ async fn wait_for_verification_code_via_loopback(
     let addr = listener.local_addr()?;
     let redirect_uri = format!("http://127.0.0.1:{}/callback", addr.port());
     let url = authorize_url(client_id, Some(&redirect_uri));
+    let portal_uri = ashpd::Uri::parse(url.as_str())
+        .map_err(|err| OAuthFlowError::InvalidUri(err.to_string()))?;
 
-    OpenFileRequest::default().ask(true).send_uri(&url).await?;
+    OpenFileRequest::default()
+        .ask(true)
+        .send_uri(&portal_uri)
+        .await?;
 
     let (mut stream, _) = tokio::time::timeout(oauth_timeout(), listener.accept())
         .await
@@ -295,6 +302,12 @@ fn map_error_for_ui(err: &OAuthFlowError) -> AuthUiErrorMessage {
             title: tr("Could not open the browser"),
             body: tr(
                 "The OpenURI portal is unavailable. You can retry or enter the code manually.",
+            ),
+        },
+        OAuthFlowError::InvalidUri(_) => AuthUiErrorMessage {
+            title: tr("Invalid authorization link"),
+            body: tr(
+                "The generated authorization URI is invalid. Check the OAuth client configuration and try again.",
             ),
         },
         OAuthFlowError::MissingCode => AuthUiErrorMessage {

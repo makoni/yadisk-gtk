@@ -141,7 +141,7 @@ impl TransferClient {
         file.sync_all().await?;
 
         if let Some(expected_md5) = expected_md5 {
-            let actual_md5 = format!("{:x}", md5.expect("md5 initialized").compute());
+            let actual_md5 = format!("{:x}", md5.expect("md5 initialized").finalize());
             if actual_md5 != expected_md5.to_ascii_lowercase() {
                 let _ = tokio::fs::remove_file(&partial).await;
                 return Err(TransferError::IntegrityMismatch {

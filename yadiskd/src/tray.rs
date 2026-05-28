@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::Context;
+use ksni::blocking::TrayMethods;
 use tokio::sync::mpsc;
 use yadisk_integrations::i18n::{product_name, sync_with_saved_language, tr};
 use yadisk_integrations::ids::{APP_ID_GTK, DBUS_NAME_SYNC};
@@ -52,20 +53,14 @@ pub fn start_status_tray(
         icon_theme_path,
         quit_tx,
     };
-    let service = ksni::TrayService::new(tray);
-    let handle = service.handle();
-    std::thread::Builder::new()
-        .name("yadisk-status-tray".to_string())
-        .spawn(move || {
-            service.spawn();
-        })?;
+    let handle = tray.spawn()?;
 
     let (tx, rx) = std::sync::mpsc::channel::<TraySyncState>();
     std::thread::Builder::new()
         .name("yadisk-status-tray-updates".to_string())
         .spawn(move || {
             while let Ok(state) = rx.recv() {
-                handle.update(|tray| {
+                let _ = handle.update(|tray| {
                     tray.state = state;
                 });
             }

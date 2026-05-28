@@ -258,7 +258,7 @@ impl SyncEngine {
             }
             hasher.consume(&buf[..read]);
         }
-        Ok(format!("{:x}", hasher.compute()))
+        Ok(format!("{:x}", hasher.finalize()))
     }
 
     async fn mark_item_synced(

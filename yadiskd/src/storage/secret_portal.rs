@@ -68,7 +68,7 @@ pub async fn retrieve_secret() -> Result<PortalSecret, PortalSecretError> {
         .await
         .map_err(PortalSecretError::Portal)?;
     let request = portal
-        .retrieve(&writer)
+        .retrieve(&writer, Default::default())
         .await
         .map_err(PortalSecretError::Portal)?;
     request.response().map_err(PortalSecretError::Portal)?;

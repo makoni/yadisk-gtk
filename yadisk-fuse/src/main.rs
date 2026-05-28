@@ -14,10 +14,12 @@ mod app {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use fuser::{
-        FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate, ReplyData,
-        ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request,
+        BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
+        INodeNo, LockOwner, MountOption, OpenAccMode, OpenFlags, RenameFlags, ReplyAttr,
+        ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite,
+        Request, TimeOrNow,
     };
-    use libc::{EIO, EISDIR, ENOENT, ENOTDIR, O_ACCMODE, O_RDWR, O_TRUNC, O_WRONLY};
+    use libc::O_TRUNC;
     use tokio::runtime::Runtime;
     use yadisk_fuse::{FuseBridgeError, YadiskFuseBridge};
     use yadisk_integrations::ids::{DBUS_INTERFACE_SYNC, DBUS_NAME_SYNC, DBUS_OBJECT_PATH_SYNC};
@@ -29,6 +31,10 @@ mod app {
     const MAX_INODE_CACHE_ENTRIES: usize = 100_000;
     const DBUS_HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(2);
     const DBUS_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
+    const EIO: Errno = Errno::EIO;
+    const EISDIR: Errno = Errno::EISDIR;
+    const ENOENT: Errno = Errno::ENOENT;
+    const ENOTDIR: Errno = Errno::ENOTDIR;
 
     struct InodeMap {
         next: u64,
@@ -346,7 +352,7 @@ mod app {
             let path = Self::normalize_remote(path);
             if path == "/" {
                 return Some(FileAttr {
-                    ino: 1,
+                    ino: INodeNo(1),
                     size: 0,
                     blocks: 0,
                     atime: SystemTime::now(),
@@ -382,7 +388,7 @@ mod app {
                 let ino = inodes.inode_for(&path);
                 let now = SystemTime::now();
                 return Some(FileAttr {
-                    ino,
+                    ino: INodeNo(ino),
                     size: 0,
                     blocks: 0,
                     atime: now,
@@ -519,7 +525,7 @@ mod app {
             None
         }
 
-        fn cache_path(&self, path: &str) -> Result<PathBuf, i32> {
+        fn cache_path(&self, path: &str) -> Result<PathBuf, Errno> {
             cache_path_for(&self.cache_root, path).map_err(|_| EIO)
         }
 
@@ -531,7 +537,7 @@ mod app {
                 .unwrap_or_else(now_unix)
         }
 
-        fn ensure_local_file_for_write(&self, path: &str, truncate: bool) -> Result<(), i32> {
+        fn ensure_local_file_for_write(&self, path: &str, truncate: bool) -> Result<(), Errno> {
             if !truncate {
                 self.ensure_downloaded(path);
             }
@@ -560,7 +566,7 @@ mod app {
             Ok(())
         }
 
-        fn sync_written_file(&self, path: &str) -> Result<(), i32> {
+        fn sync_written_file(&self, path: &str) -> Result<(), Errno> {
             let cache_path = self.cache_path(path)?;
             let meta = std::fs::metadata(&cache_path).map_err(|_| EIO)?;
             let modified = Self::metadata_mtime(&meta);
@@ -586,7 +592,7 @@ mod app {
             }
         }
 
-        fn flush_handle_if_dirty(&self, fh: u64) -> Result<(), i32> {
+        fn flush_handle_if_dirty(&self, fh: u64) -> Result<(), Errno> {
             let path = {
                 let mut handles = self.handles.lock().map_err(|_| EIO)?;
                 let Some(handle) = handles.get_mut(fh) else {
@@ -601,7 +607,7 @@ mod app {
             self.sync_written_file(&path)
         }
 
-        fn rename_cached_path(&self, from: &str, to: &str) -> Result<(), i32> {
+        fn rename_cached_path(&self, from: &str, to: &str) -> Result<(), Errno> {
             let from_cache = self.cache_path(from)?;
             let to_cache = self.cache_path(to)?;
             if std::fs::metadata(&from_cache).is_err() {
@@ -624,7 +630,8 @@ mod app {
     }
 
     impl Filesystem for YadiskFuseFs {
-        fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+            let parent = u64::from(parent);
             let Some(parent_path) = self.path_from_ino(parent) else {
                 reply.error(ENOENT);
                 return;
@@ -632,21 +639,23 @@ mod app {
             let path = Self::child_path(&parent_path, name);
             if let Some(attr) = self.item_attr(&path) {
                 if let Ok(mut inodes) = self.inodes.lock() {
-                    inodes.inc_ref(attr.ino);
+                    inodes.inc_ref(attr.ino.into());
                 }
-                reply.entry(&TTL, &attr, 0);
+                reply.entry(&TTL, &attr, Generation(0));
             } else {
                 reply.error(ENOENT);
             }
         }
 
-        fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
+        fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+            let ino = u64::from(ino);
             if let Ok(mut inodes) = self.inodes.lock() {
                 inodes.forget(ino, nlookup);
             }
         }
 
-        fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+            let ino = u64::from(ino);
             let Some(path) = self.path_from_ino(ino) else {
                 reply.error(ENOENT);
                 return;
@@ -659,13 +668,14 @@ mod app {
         }
 
         fn readdir(
-            &mut self,
-            _req: &Request<'_>,
-            ino: u64,
-            _fh: u64,
-            offset: i64,
+            &self,
+            _req: &Request,
+            ino: INodeNo,
+            _fh: FileHandle,
+            offset: u64,
             mut reply: ReplyDirectory,
         ) {
+            let ino = u64::from(ino);
             let Some(path) = self.path_from_ino(ino) else {
                 reply.error(ENOENT);
                 return;
@@ -704,22 +714,26 @@ mod app {
             for (idx, (entry_ino, entry_type, name)) in
                 entries.iter().enumerate().skip(offset as usize)
             {
-                let next = (idx + 1) as i64;
-                if reply.add(*entry_ino, next, *entry_type, name) {
+                let next = (idx + 1) as u64;
+                if reply.add(INodeNo(*entry_ino), next, *entry_type, name) {
                     break;
                 }
             }
             reply.ok();
         }
 
-        fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+        fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+            let ino = u64::from(ino);
             let Some(path) = self.path_from_ino(ino) else {
                 reply.error(ENOENT);
                 return;
             };
-            let writable = matches!(_flags & O_ACCMODE, O_WRONLY | O_RDWR);
+            let writable = matches!(
+                flags.acc_mode(),
+                OpenAccMode::O_WRONLY | OpenAccMode::O_RDWR
+            );
             if writable
-                && let Err(err) = self.ensure_local_file_for_write(&path, _flags & O_TRUNC != 0)
+                && let Err(err) = self.ensure_local_file_for_write(&path, flags.0 & O_TRUNC != 0)
             {
                 reply.error(err);
                 return;
@@ -735,19 +749,20 @@ mod app {
             } else {
                 0
             };
-            reply.opened(fh, 0);
+            reply.opened(FileHandle(fh), FopenFlags::empty());
         }
 
         fn create(
-            &mut self,
-            _req: &Request<'_>,
-            parent: u64,
+            &self,
+            _req: &Request,
+            parent: INodeNo,
             name: &OsStr,
             _mode: u32,
             _umask: u32,
             flags: i32,
             reply: ReplyCreate,
         ) {
+            let parent = u64::from(parent);
             let Some(parent_path) = self.path_from_ino(parent) else {
                 reply.error(ENOENT);
                 return;
@@ -795,20 +810,27 @@ mod app {
                     return;
                 }
             };
-            reply.created(&TTL, &attr, 0, fh, flags as u32);
+            reply.created(
+                &TTL,
+                &attr,
+                Generation(0),
+                FileHandle(fh),
+                FopenFlags::from_bits_truncate(flags as u32),
+            );
         }
 
         fn read(
-            &mut self,
-            _req: &Request<'_>,
-            ino: u64,
-            _fh: u64,
-            offset: i64,
+            &self,
+            _req: &Request,
+            ino: INodeNo,
+            _fh: FileHandle,
+            offset: u64,
             size: u32,
-            _flags: i32,
-            _lock_owner: Option<u64>,
+            _flags: OpenFlags,
+            _lock_owner: Option<LockOwner>,
             reply: ReplyData,
         ) {
+            let ino = u64::from(ino);
             let Some(path) = self.path_from_ino(ino) else {
                 reply.error(ENOENT);
                 return;
@@ -826,7 +848,7 @@ mod app {
                 return;
             };
             use std::io::{Read, Seek, SeekFrom};
-            if file.seek(SeekFrom::Start(offset.max(0) as u64)).is_err() {
+            if file.seek(SeekFrom::Start(offset)).is_err() {
                 reply.error(EIO);
                 return;
             }
@@ -845,18 +867,20 @@ mod app {
         }
 
         fn write(
-            &mut self,
-            _req: &Request<'_>,
-            ino: u64,
-            fh: u64,
-            offset: i64,
+            &self,
+            _req: &Request,
+            ino: INodeNo,
+            fh: FileHandle,
+            offset: u64,
             data: &[u8],
-            _write_flags: u32,
-            _flags: i32,
-            _lock_owner: Option<u64>,
+            _write_flags: fuser::WriteFlags,
+            _flags: OpenFlags,
+            _lock_owner: Option<LockOwner>,
             reply: ReplyWrite,
         ) {
-            let Some(path) = self.path_for_handle(ino, fh) else {
+            let ino = u64::from(ino);
+            let fh_u64 = u64::from(fh);
+            let Some(path) = self.path_for_handle(ino, fh_u64) else {
                 reply.error(ENOENT);
                 return;
             };
@@ -878,7 +902,7 @@ mod app {
                 .truncate(false)
                 .open(&cache_path)
                 .and_then(|mut file| {
-                    file.seek(SeekFrom::Start(offset.max(0) as u64))?;
+                    file.seek(SeekFrom::Start(offset))?;
                     file.write_all(data)?;
                     file.flush()?;
                     Ok(())
@@ -903,37 +927,38 @@ mod app {
                 reply.error(EIO);
                 return;
             }
-            self.mark_handle_dirty(fh);
+            self.mark_handle_dirty(fh_u64);
             reply.written(data.len() as u32);
         }
 
         fn flush(
-            &mut self,
-            _req: &Request<'_>,
-            _ino: u64,
-            fh: u64,
-            _lock_owner: u64,
+            &self,
+            _req: &Request,
+            _ino: INodeNo,
+            fh: FileHandle,
+            _lock_owner: LockOwner,
             reply: ReplyEmpty,
         ) {
-            match self.flush_handle_if_dirty(fh) {
+            match self.flush_handle_if_dirty(u64::from(fh)) {
                 Ok(()) => reply.ok(),
                 Err(err) => reply.error(err),
             }
         }
 
         fn release(
-            &mut self,
-            _req: &Request<'_>,
-            _ino: u64,
-            fh: u64,
-            _flags: i32,
-            _lock_owner: Option<u64>,
+            &self,
+            _req: &Request,
+            _ino: INodeNo,
+            fh: FileHandle,
+            _flags: OpenFlags,
+            _lock_owner: Option<LockOwner>,
             _flush: bool,
             reply: ReplyEmpty,
         ) {
-            let result = self.flush_handle_if_dirty(fh);
+            let fh_u64 = u64::from(fh);
+            let result = self.flush_handle_if_dirty(fh_u64);
             if let Ok(mut handles) = self.handles.lock() {
-                handles.remove(fh);
+                handles.remove(fh_u64);
             }
             match result {
                 Ok(()) => reply.ok(),
@@ -942,24 +967,26 @@ mod app {
         }
 
         fn setattr(
-            &mut self,
-            _req: &Request<'_>,
-            ino: u64,
+            &self,
+            _req: &Request,
+            ino: INodeNo,
             _mode: Option<u32>,
             _uid: Option<u32>,
             _gid: Option<u32>,
             size: Option<u64>,
-            _atime: Option<fuser::TimeOrNow>,
-            _mtime: Option<fuser::TimeOrNow>,
+            _atime: Option<TimeOrNow>,
+            _mtime: Option<TimeOrNow>,
             _ctime: Option<SystemTime>,
-            fh: Option<u64>,
+            fh: Option<FileHandle>,
             _crtime: Option<SystemTime>,
             _chgtime: Option<SystemTime>,
             _bkuptime: Option<SystemTime>,
-            _flags: Option<u32>,
+            _flags: Option<BsdFileFlags>,
             reply: ReplyAttr,
         ) {
-            let Some(path) = fh
+            let ino = u64::from(ino);
+            let fh_u64 = fh.map(u64::from);
+            let Some(path) = fh_u64
                 .and_then(|fh| self.path_for_handle(ino, fh))
                 .or_else(|| self.path_from_ino(ino))
             else {
@@ -1014,7 +1041,7 @@ mod app {
                 reply.error(EIO);
                 return;
             }
-            if let Some(fh) = fh {
+            if let Some(fh) = fh_u64 {
                 self.mark_handle_dirty(fh);
             }
             if let Some(attr) = self.item_attr(&path) {
@@ -1025,14 +1052,15 @@ mod app {
         }
 
         fn mkdir(
-            &mut self,
-            _req: &Request<'_>,
-            parent: u64,
+            &self,
+            _req: &Request,
+            parent: INodeNo,
             name: &OsStr,
             _mode: u32,
             _umask: u32,
             reply: ReplyEntry,
         ) {
+            let parent = u64::from(parent);
             let Some(parent_path) = self.path_from_ino(parent) else {
                 reply.error(ENOENT);
                 return;
@@ -1054,13 +1082,14 @@ mod app {
                 return;
             }
             if let Some(attr) = self.item_attr(&path) {
-                reply.entry(&TTL, &attr, 0);
+                reply.entry(&TTL, &attr, Generation(0));
             } else {
                 reply.error(EIO);
             }
         }
 
-        fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+            let parent = u64::from(parent);
             let Some(parent_path) = self.path_from_ino(parent) else {
                 reply.error(ENOENT);
                 return;
@@ -1090,7 +1119,8 @@ mod app {
             }
         }
 
-        fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+            let parent = u64::from(parent);
             let Some(parent_path) = self.path_from_ino(parent) else {
                 reply.error(ENOENT);
                 return;
@@ -1121,15 +1151,17 @@ mod app {
         }
 
         fn rename(
-            &mut self,
-            _req: &Request<'_>,
-            parent: u64,
+            &self,
+            _req: &Request,
+            parent: INodeNo,
             name: &OsStr,
-            newparent: u64,
+            newparent: INodeNo,
             newname: &OsStr,
-            _flags: u32,
+            _flags: RenameFlags,
             reply: ReplyEmpty,
         ) {
+            let parent = u64::from(parent);
+            let newparent = u64::from(newparent);
             let Some(parent_path) = self.path_from_ino(parent) else {
                 reply.error(ENOENT);
                 return;
@@ -1171,7 +1203,8 @@ mod app {
             });
         std::fs::create_dir_all(&mountpoint)?;
         let fs = YadiskFuseFs::new(rt, index, cache_root);
-        let options = vec![
+        let mut options = fuser::Config::default();
+        options.mount_options = vec![
             MountOption::FSName("yadisk-fuse".to_string()),
             MountOption::DefaultPermissions,
         ];
@@ -1214,7 +1247,7 @@ mod app {
             .map(unix_to_system_time)
             .unwrap_or_else(SystemTime::now);
         FileAttr {
-            ino,
+            ino: INodeNo(ino),
             size,
             blocks: size.div_ceil(512),
             atime: mtime,

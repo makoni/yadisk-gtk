@@ -5,7 +5,6 @@ use std::{
 };
 
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce, aead::Aead};
-use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -57,7 +56,7 @@ impl PortalTokenStore {
         ensure_parent(&self.cipher_path)?;
 
         let mut nonce = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
+        rand::fill(&mut nonce);
 
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.key));
         let ciphertext = cipher

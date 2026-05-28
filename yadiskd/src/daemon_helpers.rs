@@ -284,7 +284,7 @@ async fn file_md5_hex(path: &Path) -> anyhow::Result<String> {
         }
         hasher.consume(&buf[..read]);
     }
-    Ok(format!("{:x}", hasher.compute()))
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 async fn upload_fingerprint(sync_root: &Path, path: &str) -> Option<(u64, u128)> {

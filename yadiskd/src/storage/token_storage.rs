@@ -1,4 +1,4 @@
-use keyring::Entry;
+use keyring_core::{Entry, Error as KeyringError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use yadisk_integrations::ids::KEYRING_SERVICE;
@@ -50,7 +50,7 @@ impl OAuthState {
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("keyring error: {0}")]
-    KeyringError(#[from] keyring::Error),
+    KeyringError(#[from] KeyringError),
     #[error("token not found")]
     TokenNotFound,
     #[error("secret portal required but unavailable: {0}")]
@@ -73,7 +73,7 @@ enum Backend {
 
 impl TokenStorage {
     pub async fn new() -> Result<Self, StorageError> {
-        let entry = Entry::new(KEYRING_SERVICE, TOKEN_KEY)?;
+        let entry = keyring_entry()?;
         let preference = secret_portal::portal_preference();
 
         if preference.use_portal() {
@@ -140,7 +140,7 @@ impl TokenStorage {
             Backend::Portal(store) => store.get_token().map_err(StorageError::Portal),
             Backend::Keyring => match self.entry.get_password() {
                 Ok(token) => Ok(token),
-                Err(keyring::Error::NoEntry) => Err(StorageError::TokenNotFound),
+                Err(KeyringError::NoEntry) => Err(StorageError::TokenNotFound),
                 Err(err) => Err(StorageError::KeyringError(err)),
             },
         }
@@ -151,7 +151,7 @@ impl TokenStorage {
         match &self.backend {
             Backend::Portal(store) => store.delete_token().map_err(StorageError::Portal),
             Backend::Keyring => match self.entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
                 Err(err) => Err(StorageError::KeyringError(err)),
             },
         }
@@ -164,6 +164,11 @@ impl TokenStorage {
             Backend::Keyring => self.entry.get_password().is_ok(),
         }
     }
+}
+
+fn keyring_entry() -> Result<Entry, StorageError> {
+    keyring::use_native_store(true)?;
+    Ok(Entry::new(KEYRING_SERVICE, TOKEN_KEY)?)
 }
 
 fn migrate_keyring_token(entry: &Entry, store: &PortalTokenStore) {

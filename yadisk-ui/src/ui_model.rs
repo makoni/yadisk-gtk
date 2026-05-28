@@ -2,7 +2,7 @@ use crate::control_client::{ControlClient, ControlSnapshot};
 use crate::integration_control::{IntegrationStatus, detect_integration_status};
 use crate::service_control::{ServiceStatus, query_daemon_service_status};
 use crate::settings::{SettingsSnapshot, read_settings_snapshot};
-use keyring::Entry;
+use keyring_core::{Entry, Error as KeyringError};
 use yadisk_integrations::i18n::tr;
 use yadisk_integrations::ids::KEYRING_SERVICE;
 
@@ -159,7 +159,7 @@ fn detect_local_auth_state() -> (UiStatus, String) {
         };
     }
 
-    let entry = match Entry::new(KEYRING_SERVICE, TOKEN_KEY) {
+    let entry = match keyring_entry() {
         Ok(entry) => entry,
         Err(err) => {
             return (
@@ -177,7 +177,7 @@ fn detect_local_auth_state() -> (UiStatus, String) {
             UiStatus::Ready,
             format_control_summary("authorized", tr("Saved token found in keyring")),
         ),
-        Err(keyring::Error::NoEntry) => (
+        Err(KeyringError::NoEntry) => (
             UiStatus::NeedsSetup,
             format_control_summary("unauthorized", tr("Token is missing in keyring")),
         ),
@@ -189,6 +189,11 @@ fn detect_local_auth_state() -> (UiStatus, String) {
             ),
         ),
     }
+}
+
+fn keyring_entry() -> Result<Entry, KeyringError> {
+    keyring::use_native_store(true)?;
+    Entry::new(KEYRING_SERVICE, TOKEN_KEY)
 }
 
 fn format_control_summary(state: &str, message: String) -> String {

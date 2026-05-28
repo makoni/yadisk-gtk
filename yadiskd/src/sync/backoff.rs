@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use rand::Rng;
+use rand::{Rng, RngExt};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy)]
@@ -16,7 +16,7 @@ impl Backoff {
     }
 
     pub fn delay(&self, attempt: u32) -> Duration {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         self.delay_with_rng(attempt, &mut rng)
     }
 
@@ -26,7 +26,7 @@ impl Backoff {
         let shift = attempt.min(16);
         let exp = base_ms.saturating_mul(1u64 << shift).min(max_ms);
         let delay_ms = if self.jitter {
-            rng.gen_range(0..=exp)
+            rng.random_range(0..=exp)
         } else {
             exp
         };
