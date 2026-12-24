@@ -107,6 +107,23 @@ impl IndexStore {
         Ok(())
     }
 
+    pub async fn get_meta(&self, key: &str) -> Result<Option<String>, IndexError> {
+        let row = sqlx::query("SELECT value FROM sync_meta WHERE key = ?1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|row| row.try_get("value")).transpose()?)
+    }
+
+    pub async fn set_meta(&self, key: &str, value: &str) -> Result<(), IndexError> {
+        sqlx::query("INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?1, ?2)")
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn list_tree(&self, prefix: &str) -> Result<Vec<TreeEntry>, IndexError> {
         let [prefix_a, prefix_b] = prefix_variants(prefix);
         let pattern_a = like_pattern_for_prefix(&prefix_a);

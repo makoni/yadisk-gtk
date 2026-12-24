@@ -221,6 +221,7 @@ impl Harness {
             watcher: None,
         };
         harness.poll().await;
+        harness.apply_offline_changes().await;
         harness.materialize().await;
         harness.watcher = Some(start_notify_watcher(harness.sync.path()).unwrap());
         harness
@@ -263,6 +264,11 @@ impl Harness {
 
     async fn materialize(&mut self) {
         let (sync, cache) = (self.sync.path(), self.cache.path());
+        // The daemon does this once a minute; here it must never interfere.
+        self.history.passes_since_scan = RESCAN_PASSES;
+        ingest_missed_paths(&self.engine, sync, cache, "disk:/", &mut self.history)
+            .await
+            .unwrap();
         materialize_sync_tree(&self.engine, sync, cache, "disk:/", &mut self.history)
             .await
             .unwrap();
@@ -279,6 +285,24 @@ impl Harness {
         )
         .await
         .unwrap();
+    }
+
+    async fn apply_offline_changes(&self) {
+        apply_offline_changes(&self.engine, self.sync.path(), self.cache.path(), "disk:/")
+            .await
+            .unwrap();
+    }
+
+    /// Runs `change` as if the daemon were stopped, then starts it again.
+    async fn while_stopped(&mut self, change: impl FnOnce(&Self)) {
+        self.watcher = None;
+        self.history = MaterializeHistory::default();
+        self.seen.clear();
+        change(self);
+        self.engine.recover_after_restart().await.unwrap();
+        self.apply_offline_changes().await;
+        self.materialize().await;
+        self.watcher = Some(start_notify_watcher(self.sync.path()).unwrap());
     }
 
     async fn events(&mut self) {
@@ -881,4 +905,144 @@ async fn cache_of_a_remotely_deleted_file_is_removed() {
     h.disk.0.lock().unwrap().entries.clear();
     h.settle().await;
     assert!(!h.cache.path().join("disk:/a.txt").exists());
+}
+
+/// A folder tree next to the sync folder, on the same file system.
+fn outside_tree() -> tempfile::TempDir {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("New/Sub")).unwrap();
+    std::fs::write(outside.path().join("New/a.txt"), b"A").unwrap();
+    std::fs::write(outside.path().join("New/Sub/b.txt"), b"B").unwrap();
+    outside
+}
+
+fn new_tree() -> [(String, Option<Vec<u8>>); 4] {
+    [
+        dir("disk:/New"),
+        dir("disk:/New/Sub"),
+        file("disk:/New/Sub/b.txt", b"B"),
+        file("disk:/New/a.txt", b"A"),
+    ]
+}
+
+#[tokio::test]
+async fn folder_moved_in_is_uploaded_with_its_content() {
+    let mut h = Harness::start(&[]).await;
+    let outside = outside_tree();
+    std::fs::rename(outside.path().join("New"), h.local("New")).unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), new_tree());
+    assert!(h.engine.list_conflicts().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn files_without_events_are_found_by_the_periodic_scan() {
+    let mut h = Harness::start(&[]).await;
+    std::fs::create_dir_all(h.local("New/Sub")).unwrap();
+    std::fs::write(h.local("New/a.txt"), b"A").unwrap();
+    std::fs::write(h.local("New/Sub/b.txt"), b"B").unwrap();
+    h.watcher = Some(start_notify_watcher(h.sync.path()).unwrap());
+    h.settle().await;
+    assert_eq!(h.remote(), new_tree());
+}
+
+#[tokio::test]
+async fn changes_made_while_stopped_are_synced() {
+    let mut h = Harness::start(&[
+        ("disk:/Docs", None),
+        ("disk:/Docs/cloud.txt", Some(b"cloud")),
+        ("disk:/edit.txt", Some(b"old")),
+        ("disk:/gone.txt", Some(b"gone")),
+        ("disk:/keep.txt", Some(b"keep")),
+        ("disk:/name.txt", Some(b"name")),
+    ])
+    .await;
+    h.download("disk:/edit.txt").await;
+    h.while_stopped(|h| {
+        h.rename("Docs", "Papers");
+        h.rename("Papers/cloud.txt", "Papers/renamed.txt");
+        h.rename("name.txt", "other.txt");
+        std::fs::write(h.local("edit.txt"), b"new text").unwrap();
+        std::fs::remove_file(h.local("gone.txt")).unwrap();
+        std::fs::create_dir(h.local("Fresh")).unwrap();
+        std::fs::write(h.local("Fresh/file.txt"), b"fresh").unwrap();
+    })
+    .await;
+    h.settle().await;
+    assert_eq!(
+        h.remote(),
+        [
+            dir("disk:/Fresh"),
+            file("disk:/Fresh/file.txt", b"fresh"),
+            dir("disk:/Papers"),
+            file("disk:/Papers/renamed.txt", b"cloud"),
+            file("disk:/edit.txt", b"new text"),
+            file("disk:/keep.txt", b"keep"),
+            file("disk:/other.txt", b"name"),
+        ]
+    );
+    assert_eq!(h.remote_trash(), ["disk:/gone.txt"]);
+    assert!(!h.local("gone.txt").exists() && !h.local("Docs").exists());
+}
+
+#[tokio::test]
+async fn emptied_or_replaced_sync_folder_does_not_delete_remote_files() {
+    let remote = [
+        ("disk:/a.txt", Some(&b"A"[..])),
+        ("disk:/b.txt", Some(b"B")),
+    ];
+    let mut h = Harness::start(&remote).await;
+    h.while_stopped(|h| {
+        std::fs::remove_file(h.local("a.txt")).unwrap();
+        std::fs::remove_file(h.local("b.txt")).unwrap();
+    })
+    .await;
+    h.settle().await;
+    assert_eq!(h.remote().len(), 2);
+    assert!(h.local("a.txt").exists() && h.local("b.txt").exists());
+
+    h.while_stopped(|h| {
+        std::fs::remove_dir_all(h.sync.path()).unwrap();
+        std::fs::create_dir(h.sync.path()).unwrap();
+        std::fs::write(h.local("a.txt"), b"").unwrap();
+    })
+    .await;
+    h.settle().await;
+    assert!(h.remote_trash().is_empty());
+    assert_eq!(h.remote().len(), 2);
+}
+
+#[tokio::test]
+async fn folder_being_deleted_does_not_come_back() {
+    let mut h = Harness::start(&[("disk:/Docs", None), ("disk:/Docs/a.txt", Some(b"A"))]).await;
+    h.fail("DELETE", Some(503));
+    std::fs::remove_dir_all(h.local("Docs")).unwrap();
+    h.settle().await;
+    assert!(!h.local("Docs").exists());
+    h.fail("DELETE", None);
+    h.engine.retry_delayed_now().await.unwrap();
+    h.settle().await;
+    assert!(h.remote().is_empty());
+    assert!(!h.local("Docs").exists());
+}
+
+#[tokio::test]
+async fn file_lost_together_with_its_cache_is_downloaded_again() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"A")), ("disk:/b.txt", Some(b"B"))]).await;
+    h.download("disk:/a.txt").await;
+    h.download("disk:/b.txt").await;
+    sqlx::query("DELETE FROM local_files")
+        .execute(h.index.pool())
+        .await
+        .unwrap();
+    h.while_stopped(|h| {
+        std::fs::remove_dir_all(h.cache.path().join("disk:")).unwrap();
+        std::fs::remove_file(h.local("a.txt")).unwrap();
+    })
+    .await;
+    h.settle().await;
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"A");
+    assert_eq!(std::fs::read(h.local("b.txt")).unwrap(), b"B");
+    assert_eq!(h.remote().len(), 2);
+    assert!(h.remote_trash().is_empty());
 }
