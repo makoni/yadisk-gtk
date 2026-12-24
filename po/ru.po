@@ -551,3 +551,15 @@ msgstr "Файл изменили и здесь, и в облаке"
 
 msgid "Your version was saved as {name}"
 msgstr "Ваша версия сохранена как {name}"
+
+msgid "Action failed"
+msgstr "Действие не выполнено"
+
+msgid "yadiskd is not installed. Install the package or run packaging/host/install-app.sh."
+msgstr "Служба yadiskd не установлена. Установите пакет или запустите packaging/host/install-app.sh."
+
+msgid "The components are built from source, which was not found. Use Guided Install instead."
+msgstr "Компоненты собираются из исходного кода, а он не найден. Воспользуйтесь пошаговой установкой."
+
+msgid "Retry Sync"
+msgstr "Повторить синхронизацию"

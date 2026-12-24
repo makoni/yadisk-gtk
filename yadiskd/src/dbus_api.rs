@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -11,6 +10,7 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use url::Url;
 use yadisk_core::OAuthClient;
+use yadisk_integrations::components::IntegrationStatus;
 use yadisk_integrations::ids::{
     DBUS_ERROR_BUSY, DBUS_ERROR_FAILED, DBUS_ERROR_INVALID_PATH, DBUS_ERROR_NOT_FOUND,
 };
@@ -338,41 +338,14 @@ impl ControlDbusService {
     }
 
     fn detect_integration_status() -> (String, String) {
-        let nautilus_installed = active_nautilus_extension_dir()
-            .join("libyadisk_nautilus.so")
-            .is_file();
-        let fuse_installed = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|home| home.join(".local/bin/yadisk-fuse"))
-            .is_some_and(|path| path.is_file());
-        let emblems_installed = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|home| {
-                home.join(".local/share/icons/hicolor/scalable/emblems")
-                    .join("cloud-outline-thin-symbolic.svg")
-            })
-            .is_some_and(|path| path.is_file());
-        let state = if nautilus_installed && fuse_installed && emblems_installed {
-            "ok".to_string()
-        } else {
-            "needs_setup".to_string()
-        };
-        let mut missing = Vec::new();
-        if !nautilus_installed {
-            missing.push("nautilus_extension");
-        }
-        if !fuse_installed {
-            missing.push("fuse_helper");
-        }
-        if !emblems_installed {
-            missing.push("emblems");
-        }
+        let status = IntegrationStatus::detect();
+        let missing = status.missing();
         let message = if missing.is_empty() {
             "all integration components are present".to_string()
         } else {
             format!("missing components: {}", missing.join(", "))
         };
-        (state, message)
+        (status.summary_state().to_string(), message)
     }
 }
 
@@ -390,43 +363,6 @@ impl Default for ControlDbusService {
 
 fn code_challenge(code_verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier))
-}
-
-fn nautilus_candidate_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(path) = std::env::var_os("YADISK_NAUTILUS_EXT_DIR") {
-        paths.push(PathBuf::from(path));
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        paths.push(home.join(".local/lib/nautilus/extensions-4"));
-    }
-    paths.push(PathBuf::from("/usr/lib/nautilus/extensions-4"));
-    paths.push(PathBuf::from(
-        "/usr/lib/x86_64-linux-gnu/nautilus/extensions-4",
-    ));
-    paths
-}
-
-fn active_nautilus_extension_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("YADISK_NAUTILUS_EXT_DIR") {
-        return PathBuf::from(path);
-    }
-    let output = Command::new("pkg-config")
-        .arg("--variable=extensiondir")
-        .arg("libnautilus-extension-4")
-        .output();
-    if let Ok(output) = output
-        && output.status.success()
-    {
-        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !value.is_empty() {
-            return PathBuf::from(value);
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        return home.join(".local/lib/nautilus/extensions-4");
-    }
-    PathBuf::from(".local/lib/nautilus/extensions-4")
 }
 
 #[interface(name = "me.spaceinbox.yadisk.Sync1")]

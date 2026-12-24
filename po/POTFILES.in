@@ -4,3 +4,5 @@ yadisk-ui/src/integration_control.rs
 yadisk-nautilus/src/lib.rs
 yadiskd/src/tray.rs
 yadiskd/src/daemon_helpers.rs
+yadisk-integrations/src/components.rs
+yadisk-ui/src/service_control.rs

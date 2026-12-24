@@ -1,0 +1,176 @@
+//! Finds the installed parts of the Files integration.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::i18n::tr;
+
+pub const NAUTILUS_LIB_NAME: &str = "libyadisk_nautilus.so";
+pub const FUSE_BIN_NAME: &str = "yadisk-fuse";
+pub const FUSE_UNIT_NAME: &str = "yadisk-fuse.service";
+pub const EMBLEM_DIR: &str = "icons/hicolor/scalable/emblems";
+const EMBLEM_NAME: &str = "cloud-outline-thin-symbolic.svg";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntegrationStatus {
+    pub nautilus_extension_installed: bool,
+    pub fuse_helper_installed: bool,
+    pub emblems_installed: bool,
+}
+
+impl IntegrationStatus {
+    pub fn detect() -> Self {
+        Self {
+            nautilus_extension_installed: nautilus_extension_dir()
+                .join(NAUTILUS_LIB_NAME)
+                .is_file(),
+            fuse_helper_installed: find_program(FUSE_BIN_NAME).is_some()
+                && user_unit_dirs()
+                    .iter()
+                    .any(|dir| dir.join(FUSE_UNIT_NAME).is_file()),
+            emblems_installed: data_dirs()
+                .iter()
+                .any(|dir| dir.join(EMBLEM_DIR).join(EMBLEM_NAME).is_file()),
+        }
+    }
+
+    pub fn missing(&self) -> Vec<&'static str> {
+        [
+            (self.nautilus_extension_installed, "nautilus_extension"),
+            (self.fuse_helper_installed, "fuse_helper"),
+            (self.emblems_installed, "emblems"),
+        ]
+        .into_iter()
+        .filter(|(installed, _)| !installed)
+        .map(|(_, name)| name)
+        .collect()
+    }
+
+    pub fn summary_state(&self) -> &'static str {
+        if self.missing().is_empty() {
+            "ok"
+        } else {
+            "needs_setup"
+        }
+    }
+
+    pub fn summary_message(&self) -> String {
+        let missing: Vec<_> = self
+            .missing()
+            .into_iter()
+            .map(|name| match name {
+                "nautilus_extension" => tr("Nautilus extension"),
+                "fuse_helper" => tr("FUSE helper"),
+                _ => tr("Emblems"),
+            })
+            .collect();
+        if missing.is_empty() {
+            return tr("All integration components are present");
+        }
+        format!("{}: {}", tr("Missing components"), missing.join(", "))
+    }
+}
+
+/// The folder Files loads extensions from.
+pub fn nautilus_extension_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("YADISK_NAUTILUS_EXT_DIR") {
+        return PathBuf::from(path);
+    }
+    pkg_config_extension_dir()
+        .or_else(|| {
+            // Without development packages `pkg-config` knows nothing.
+            system_extension_dirs().into_iter().find(|dir| dir.is_dir())
+        })
+        .unwrap_or_else(home_extension_dir)
+}
+
+/// All folders the extension may have been installed to.
+pub fn nautilus_extension_dirs() -> Vec<PathBuf> {
+    let mut dirs = system_extension_dirs();
+    dirs.push(nautilus_extension_dir());
+    dirs.push(home_extension_dir());
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+fn system_extension_dirs() -> Vec<PathBuf> {
+    let multiarch = format!("/usr/lib/{}-linux-gnu", std::env::consts::ARCH);
+    [multiarch.as_str(), "/usr/lib64", "/usr/lib"]
+        .iter()
+        .map(|lib| Path::new(lib).join("nautilus/extensions-4"))
+        .collect()
+}
+
+fn home_extension_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join(".local/lib/nautilus/extensions-4")
+}
+
+fn pkg_config_extension_dir() -> Option<PathBuf> {
+    let output = Command::new("pkg-config")
+        .args(["--variable=extensiondir", "libnautilus-extension-4"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!value.is_empty()).then(|| PathBuf::from(value))
+}
+
+/// Looks in `~/.local/bin`, which services often lack in `PATH`, and in `PATH`.
+pub fn find_program(name: &str) -> Option<PathBuf> {
+    let local = dirs::home_dir().map(|home| home.join(".local/bin"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    local
+        .into_iter()
+        .chain(std::env::split_paths(&path))
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+pub fn user_unit_dirs() -> Vec<PathBuf> {
+    [dirs::config_dir(), dirs::data_dir()]
+        .into_iter()
+        .flatten()
+        .chain(["/etc", "/usr/local/lib", "/usr/lib"].map(PathBuf::from))
+        .map(|dir| dir.join("systemd/user"))
+        .collect()
+}
+
+fn data_dirs() -> Vec<PathBuf> {
+    let system = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    dirs::data_dir()
+        .into_iter()
+        .chain(std::env::split_paths(&system))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_lists_exactly_the_missing_components() {
+        let mut status = IntegrationStatus {
+            nautilus_extension_installed: false,
+            fuse_helper_installed: true,
+            emblems_installed: false,
+        };
+        assert_eq!(status.missing(), ["nautilus_extension", "emblems"]);
+        assert_eq!(status.summary_state(), "needs_setup");
+        let message = status.summary_message();
+        assert!(message.contains(&tr("Nautilus extension")) && message.contains(&tr("Emblems")));
+        status.nautilus_extension_installed = true;
+        status.emblems_installed = true;
+        assert_eq!(status.summary_state(), "ok");
+    }
+
+    #[test]
+    fn finds_programs_in_path() {
+        assert!(find_program("sh").is_some());
+        assert_eq!(find_program("yadisk-no-such-program"), None);
+    }
+}

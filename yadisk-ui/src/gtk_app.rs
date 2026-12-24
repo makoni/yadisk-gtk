@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use gtk4::{gio, glib, prelude::*};
 use libadwaita::prelude::*;
 use libadwaita::{ColorScheme, StyleManager};
+use yadisk_integrations::components::IntegrationStatus;
 use yadisk_integrations::i18n::{apply_language_preference, product_name, tr};
 use yadisk_integrations::ids::APP_ID_GTK;
 use yadisk_integrations::preferences::{LanguagePreference, load_ui_preferences};
@@ -15,8 +16,7 @@ use yadisk_integrations::preferences::{LanguagePreference, load_ui_preferences};
 use crate::control_client::ControlClient;
 use crate::diagnostics::{diagnostics_report_json, export_support_bundle};
 use crate::integration_control::{
-    detect_integration_status, ensure_auto_install_permissions, guided_install_commands,
-    run_auto_install, run_auto_uninstall,
+    ensure_auto_install_permissions, guided_install_commands, run_auto_install, run_auto_uninstall,
 };
 use crate::service_control::{
     ServiceAction, auto_import_oauth_credentials, configure_oauth_credentials,
@@ -183,7 +183,7 @@ fn build_window(app: &libadwaita::Application, start_tab: Option<String>) {
     if let Some(start_tab) = start_tab.as_deref() {
         stack.set_visible_child_name(start_tab);
     }
-    apply_model(&widgets, &UiModel::collect());
+    refresh_ui_async(&widgets);
 
     let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
     container.set_margin_start(18);
@@ -660,14 +660,14 @@ fn wire_actions(
             let stack = stack.clone();
             spawn_blocking(
                 || -> AuthStartOutcome {
-                    match start_auth_with_daemon_bootstrap() {
+                    match ControlClient::start_auth_with_retry() {
                         Ok(url) => AuthStartOutcome::AuthUrl(url),
                         Err(err) => {
                             let mut message = err.to_string();
                             if !oauth_credentials_configured()
                                 && auto_import_oauth_credentials().unwrap_or(false)
                             {
-                                match start_auth_with_daemon_bootstrap() {
+                                match ControlClient::start_auth_with_retry() {
                                     Ok(url) => return AuthStartOutcome::AuthUrl(url),
                                     Err(retry_err) => message = retry_err.to_string(),
                                 }
@@ -712,20 +712,13 @@ fn wire_actions(
             );
         });
     }
-    if let Some(button) = find_button(stack, ACTION_AUTH_CANCEL) {
-        let widgets = Rc::clone(&widgets);
-        button.connect_clicked(move |_| {
-            let widgets = Rc::clone(&widgets);
-            spawn_blocking(
-                || {
-                    if let Ok(client) = ControlClient::connect() {
-                        let _ = client.cancel_auth();
-                    }
-                },
-                move |()| refresh_ui_async(&widgets),
-            );
-        });
-    }
+    connect_background_action(stack, ACTION_AUTH_CANCEL, &widgets, window, || {
+        match ControlClient::connect() {
+            Ok(client) => client.cancel_auth(),
+            // There is nothing to cancel.
+            Err(_) => Ok(()),
+        }
+    });
     if let Some(button) = find_button(stack, ACTION_LOGOUT) {
         let widgets = Rc::clone(&widgets);
         let window = window.clone();
@@ -741,56 +734,27 @@ fn wire_actions(
             dialog.set_close_response("cancel");
             dialog.set_response_appearance("logout", libadwaita::ResponseAppearance::Destructive);
             let widgets_for_response = Rc::clone(&widgets);
+            let window = window.clone();
             dialog.connect_response(None, move |dialog, response| {
-                let do_logout = response == "logout";
                 dialog.hide();
-                let widgets = Rc::clone(&widgets_for_response);
-                spawn_blocking(
-                    move || {
-                        if do_logout && let Ok(client) = ControlClient::connect() {
-                            let _ = client.logout();
-                        }
-                    },
-                    move |()| refresh_ui_async(&widgets),
-                );
+                if response == "logout" {
+                    run_background_action(&widgets_for_response, &window, || {
+                        ControlClient::connect_or_start()?.logout()
+                    });
+                }
             });
             dialog.present();
         });
     }
-    if let Some(button) = find_button(stack, ACTION_DAEMON_START) {
-        let widgets = Rc::clone(&widgets);
-        button.connect_clicked(move |_| {
-            let widgets = Rc::clone(&widgets);
-            spawn_blocking(
-                || {
-                    let _ = run_service_action(ServiceAction::Start);
-                },
-                move |()| refresh_ui_async(&widgets),
-            );
-        });
-    }
-    if let Some(button) = find_button(stack, ACTION_DAEMON_STOP) {
-        let widgets = Rc::clone(&widgets);
-        button.connect_clicked(move |_| {
-            let widgets = Rc::clone(&widgets);
-            spawn_blocking(
-                || {
-                    let _ = run_service_action(ServiceAction::Stop);
-                },
-                move |()| refresh_ui_async(&widgets),
-            );
-        });
-    }
-    if let Some(button) = find_button(stack, ACTION_DAEMON_RESTART) {
-        let widgets = Rc::clone(&widgets);
-        button.connect_clicked(move |_| {
-            let widgets = Rc::clone(&widgets);
-            spawn_blocking(
-                || {
-                    let _ = run_service_action(ServiceAction::Restart);
-                },
-                move |()| refresh_ui_async(&widgets),
-            );
+    for (name, action) in [
+        (ACTION_DAEMON_START, ServiceAction::Start),
+        (ACTION_DAEMON_STOP, ServiceAction::Stop),
+        (ACTION_DAEMON_RESTART, ServiceAction::Restart),
+        (ACTION_AUTOSTART_ENABLE, ServiceAction::EnableAutostart),
+        (ACTION_AUTOSTART_DISABLE, ServiceAction::DisableAutostart),
+    ] {
+        connect_background_action(stack, name, &widgets, window, move || {
+            run_service_action(action)
         });
     }
     if let Some(button) = find_button(stack, ACTION_INTEGRATIONS_CHECK) {
@@ -905,30 +869,6 @@ fn wire_actions(
             dialog.present();
         });
     }
-    if let Some(button) = find_button(stack, ACTION_AUTOSTART_ENABLE) {
-        let widgets = Rc::clone(&widgets);
-        button.connect_clicked(move |_| {
-            let widgets = Rc::clone(&widgets);
-            spawn_blocking(
-                || {
-                    let _ = run_service_action(ServiceAction::EnableAutostart);
-                },
-                move |()| refresh_ui_async(&widgets),
-            );
-        });
-    }
-    if let Some(button) = find_button(stack, ACTION_AUTOSTART_DISABLE) {
-        let widgets = Rc::clone(&widgets);
-        button.connect_clicked(move |_| {
-            let widgets = Rc::clone(&widgets);
-            spawn_blocking(
-                || {
-                    let _ = run_service_action(ServiceAction::DisableAutostart);
-                },
-                move |()| refresh_ui_async(&widgets),
-            );
-        });
-    }
     if let Some(button) = find_button(stack, ACTION_DIAGNOSTICS_DUMP) {
         let widgets = Rc::clone(&widgets);
         let window = window.clone();
@@ -1012,6 +952,44 @@ fn wire_actions(
     }
 }
 
+fn connect_background_action<F>(
+    stack: &gtk4::Stack,
+    button_name: &str,
+    widgets: &Rc<Widgets>,
+    window: &libadwaita::ApplicationWindow,
+    action: F,
+) where
+    F: Fn() -> Result<()> + Clone + Send + 'static,
+{
+    let Some(button) = find_button(stack, button_name) else {
+        return;
+    };
+    let widgets = Rc::clone(widgets);
+    let window = window.clone();
+    button.connect_clicked(move |_| run_background_action(&widgets, &window, action.clone()));
+}
+
+/// Shows an error if the action fails.
+fn run_background_action<F>(
+    widgets: &Rc<Widgets>,
+    window: &libadwaita::ApplicationWindow,
+    action: F,
+) where
+    F: FnOnce() -> Result<()> + Send + 'static,
+{
+    let widgets = Rc::clone(widgets);
+    let window = window.clone();
+    spawn_blocking(
+        move || action().map_err(|err| format!("{err:#}")),
+        move |result| {
+            if let Err(message) = result {
+                show_text_dialog(&window, tr("Action failed").as_str(), &message);
+            }
+            refresh_ui_async(&widgets);
+        },
+    );
+}
+
 fn find_button(root: &gtk4::Stack, widget_name: &str) -> Option<gtk4::Button> {
     fn search(widget: &gtk4::Widget, widget_name: &str) -> Option<gtk4::Button> {
         if widget.widget_name() == widget_name {
@@ -1027,38 +1005,6 @@ fn find_button(root: &gtk4::Stack, widget_name: &str) -> Option<gtk4::Button> {
         None
     }
     search(root.as_ref(), widget_name)
-}
-
-fn start_auth_with_daemon_bootstrap() -> Result<String> {
-    let first_error = match start_auth_once() {
-        Ok(url) => return Ok(url),
-        Err(err) => err,
-    };
-    let _ = run_service_action(ServiceAction::Restart);
-    match start_auth_once() {
-        Ok(url) => Ok(url),
-        Err(retry_error) => Err(anyhow::anyhow!(
-            "initial attempt failed: {first_error}; retry after daemon restart failed: {retry_error}"
-        )),
-    }
-}
-
-fn start_auth_once() -> Result<String> {
-    if let Ok(client) = ControlClient::connect() {
-        return client.start_auth();
-    }
-    run_service_action(ServiceAction::Start)?;
-    let client = ControlClient::connect()?;
-    client.start_auth()
-}
-
-fn submit_auth_code_with_daemon_bootstrap(code: &str) -> Result<()> {
-    if let Ok(client) = ControlClient::connect() {
-        return client.submit_auth_code(code);
-    }
-    run_service_action(ServiceAction::Start)?;
-    let client = ControlClient::connect()?;
-    client.submit_auth_code(code)
 }
 
 fn open_browser_url(url: &str) {
@@ -1168,7 +1114,9 @@ fn prompt_auth_code_dialog_with_initial(
                 let window = window_for_response.clone();
                 spawn_blocking(
                     move || -> Result<PostAuthOutcome, String> {
-                        submit_auth_code_with_daemon_bootstrap(&code).map_err(|e| e.to_string())?;
+                        ControlClient::connect_or_start()
+                            .and_then(|client| client.submit_auth_code(&code))
+                            .map_err(|err| format!("{err:#}"))?;
                         Ok(run_post_auth_steps())
                     },
                     move |result| {
@@ -1219,9 +1167,8 @@ fn prompt_auth_code_dialog_with_initial(
 
 fn run_post_auth_steps() -> PostAuthOutcome {
     let mut warnings = Vec::new();
-    if let Err(err) = run_service_action(ServiceAction::Restart)
-        .or_else(|_| run_service_action(ServiceAction::Start))
-    {
+    // The daemon that accepted the code already works with it.
+    if let Err(err) = run_service_action(ServiceAction::Start) {
         warnings.push(format!(
             "{}\n{err}",
             tr("Could not restart or start the sync service:")
@@ -1316,7 +1263,7 @@ fn prompt_nautilus_restart_dialog(
 }
 
 fn restart_nautilus() -> Result<()> {
-    let integration_status = detect_integration_status();
+    let integration_status = IntegrationStatus::detect();
     let before = nautilus_pids();
     let quit_status = Command::new("nautilus")
         .arg("-q")
@@ -1517,7 +1464,7 @@ fn prompt_oauth_credentials_dialog_with_initial(
                 move || -> Result<String, String> {
                     configure_oauth_credentials(&id, &secret)
                         .map_err(|e| format!("{}\n{e}", tr("Could not save OAuth credentials:")))?;
-                    start_auth_with_daemon_bootstrap().map_err(|e| {
+                    ControlClient::start_auth_with_retry().map_err(|e| {
                         format!(
                             "{}\n{e}",
                             tr("Could not start authorization after saving credentials:")

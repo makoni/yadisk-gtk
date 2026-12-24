@@ -199,7 +199,6 @@
   - [x] Управление кэшем (LRU eviction)
 - [x] **systemd unit** — правильная конфигурация:
   - [x] `yadiskd.service` с restart policy и dependencies
-  - [x] `yadiskd.path` для auto-restart при изменении токена
   - [x] Логирование через journald
 - [x] Подготовлен host-side smoke script для GNOME/D-Bus проверки: `packaging/host/gnome-live-smoke.sh`.
 
@@ -453,7 +452,6 @@
 
 - systemd --user:
   - `yadiskd.service` (демон)
-  - `yadiskd.path` (опционально)
 - Flatpak manifest:
   - Разрешения на D‑Bus, сеть, portal access.
   - Ограничить доступ к файловой системе.

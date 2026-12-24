@@ -1,13 +1,17 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use yadisk_integrations::ids::{
     DBUS_INTERFACE_CONTROL, DBUS_NAME_CONTROL, DBUS_OBJECT_PATH_CONTROL,
 };
-use zbus::blocking::{Connection, Proxy, connection::Builder as ConnectionBuilder};
+use zbus::blocking::{Connection, Proxy, connection::Builder as ConnectionBuilder, fdo::DBusProxy};
+
+use crate::service_control::{ServiceAction, run_service_action};
 
 const CONTROL_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_ACTION_TIMEOUT: Duration = Duration::from_secs(15);
+const CONTROL_START_TIMEOUT: Duration = Duration::from_secs(20);
+const CONTROL_START_POLL: Duration = Duration::from_millis(200);
 const CONTROL_SUBMIT_AUTH_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,9 +27,46 @@ pub struct ControlSnapshot {
 pub struct ControlClient {}
 
 impl ControlClient {
+    /// Fails right away if the daemon does not run.
     pub fn connect() -> Result<Self> {
-        let _ = connect_control(CONTROL_STATUS_TIMEOUT)?;
+        let connection = connect_control(CONTROL_STATUS_TIMEOUT)?;
+        let running = DBusProxy::new(&connection)?.name_has_owner(DBUS_NAME_CONTROL.try_into()?)?;
+        anyhow::ensure!(running, "the sync service is not running");
         Ok(Self {})
+    }
+
+    /// Waits for a daemon that is starting. It appears on the bus only after it
+    /// has opened the index and the keyring.
+    pub fn wait() -> Result<Self> {
+        let deadline = Instant::now() + CONTROL_START_TIMEOUT;
+        loop {
+            match Self::connect() {
+                Err(_) if Instant::now() < deadline => std::thread::sleep(CONTROL_START_POLL),
+                result => return result,
+            }
+        }
+    }
+
+    pub fn connect_or_start() -> Result<Self> {
+        Self::connect().or_else(|_| {
+            run_service_action(ServiceAction::Start)?;
+            Self::wait()
+        })
+    }
+
+    /// Restarts the daemon if the first attempt fails: it reads the OAuth
+    /// credentials only when it starts.
+    pub fn start_auth_with_retry() -> Result<String> {
+        let first = match Self::connect_or_start().and_then(|client| client.start_auth()) {
+            Ok(url) => return Ok(url),
+            Err(err) => err,
+        };
+        run_service_action(ServiceAction::Restart)
+            .and_then(|()| Self::wait())
+            .and_then(|client| client.start_auth())
+            .map_err(|retry| {
+                anyhow::anyhow!("{first:#}; after restarting the sync service: {retry:#}")
+            })
     }
 
     pub fn get_statuses(&self) -> Result<ControlSnapshot> {

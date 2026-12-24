@@ -47,4 +47,10 @@ mkdir -p "${install_dir}"
 install -m 0755 "target/release/yadisk-fuse" "${install_dir}/yadisk-fuse"
 
 echo "[install] installed: ${install_dir}/yadisk-fuse"
-echo "[install] run: YADISK_SYNC_DIR=\"\${YADISK_SYNC_DIR:-${HOME}/Yandex Disk}\" ${install_dir}/yadisk-fuse --mount \"\${YADISK_SYNC_DIR:-${HOME}/Yandex Disk}\""
+
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+if [[ ! -e "${unit_dir}/yadisk-fuse.service" ]]; then
+  install -D -m 0644 packaging/systemd/yadisk-fuse.service "${unit_dir}/yadisk-fuse.service"
+  systemctl --user daemon-reload || true
+fi
+echo "[install] start the mount: systemctl --user start yadisk-fuse.service"

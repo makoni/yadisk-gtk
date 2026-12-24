@@ -2,11 +2,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result};
+use yadisk_integrations::components::find_program;
+use yadisk_integrations::i18n::tr;
+
+use crate::integration_control::source_root;
 
 const USER_SERVICE_NAME: &str = "yadiskd.service";
-const USER_SERVICE_DIR: &str = "systemd/user";
-const SERVICE_TEMPLATE_REL: &str = "packaging/systemd/yadiskd.service";
-const LOCAL_BIN_NAME: &str = "yadiskd";
+const SERVICE_TEMPLATE: &str = include_str!("../../packaging/systemd/yadiskd.service");
+const DAEMON_BIN_NAME: &str = "yadiskd";
 const DAEMON_BIN_ENV: &str = "YADISK_DAEMON_BIN";
 const APP_CONFIG_DIR: &str = "yadisk-gtk";
 const OAUTH_ENV_FILENAME: &str = "oauth.env";
@@ -58,34 +61,13 @@ pub fn query_daemon_service_status() -> Result<ServiceStatus> {
 }
 
 pub fn run_service_action(action: ServiceAction) -> Result<()> {
-    sync_daemon_binary_for_action(action)?;
-    sync_user_service_unit_for_action(action)?;
-    let output = run_systemctl_action(action)?;
-    if output.status.success() {
-        return Ok(());
+    if matches!(
+        action,
+        ServiceAction::Start | ServiceAction::Restart | ServiceAction::EnableAutostart
+    ) {
+        ensure_user_service()?;
     }
-
-    let details = command_output(&output);
-    if is_unit_not_found(&details) {
-        bootstrap_user_service()?;
-        let retry = run_systemctl_action(action)?;
-        if retry.status.success() {
-            return Ok(());
-        }
-        anyhow::bail!(
-            "systemctl --user {} {} failed after bootstrap: {}",
-            action.as_systemctl_action(),
-            USER_SERVICE_NAME,
-            command_output(&retry)
-        );
-    }
-
-    anyhow::bail!(
-        "systemctl --user {} {} failed: {}",
-        action.as_systemctl_action(),
-        USER_SERVICE_NAME,
-        details
-    );
+    run_systemctl(&[action.as_systemctl_action(), USER_SERVICE_NAME])
 }
 
 pub fn recent_daemon_journal(limit: usize) -> Result<String> {
@@ -159,11 +141,7 @@ pub fn configure_oauth_credentials_with_redirect(
     }
     write_private_file(&env_file, &payload)
         .with_context(|| format!("failed to write {}", env_file.display()))?;
-    sync_user_service_unit_for_action(ServiceAction::Start)?;
-    if run_service_action(ServiceAction::Restart).is_err() {
-        run_service_action(ServiceAction::Start)?;
-    }
-    Ok(())
+    run_service_action(ServiceAction::Restart)
 }
 
 /// Replaces a file without other users being able to read it at any moment.
@@ -225,224 +203,77 @@ pub fn auto_import_oauth_credentials() -> Result<bool> {
     Ok(false)
 }
 
-fn sync_daemon_binary_for_action(action: ServiceAction) -> Result<()> {
-    if !matches!(
-        action,
-        ServiceAction::Start | ServiceAction::Restart | ServiceAction::EnableAutostart
-    ) {
+/// Creates the service unit if there is none. An existing one is never changed:
+/// it belongs to a package, to the install script or to the user.
+fn ensure_user_service() -> Result<()> {
+    let known = Command::new("systemctl")
+        .args(["--user", "cat", USER_SERVICE_NAME])
+        .output()
+        .context("failed to run systemctl --user cat")?;
+    if known.status.success() {
         return Ok(());
     }
-    if let Ok(path) = std::env::var(DAEMON_BIN_ENV) {
-        let candidate = PathBuf::from(path);
-        if candidate.is_file() {
-            return Ok(());
+    let unit_path = dirs::config_dir()
+        .context("failed to resolve user config directory")?
+        .join("systemd/user")
+        .join(USER_SERVICE_NAME);
+    if !unit_path.exists() {
+        let unit = rewrite_exec_start(SERVICE_TEMPLATE, &find_daemon_binary()?);
+        if let Some(dir) = unit_path.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create {}", dir.display()))?;
         }
-        anyhow::bail!("{DAEMON_BIN_ENV} points to a missing file");
+        std::fs::write(&unit_path, unit)
+            .with_context(|| format!("failed to write {}", unit_path.display()))?;
     }
-    let local_bin = home_local_bin_path()?;
-    if let Some(candidate) = find_repo_daemon_binary() {
-        install_binary(&candidate, &local_bin)?;
-        return Ok(());
-    }
-    if local_bin.is_file() {
-        return Ok(());
-    }
-
-    let build_status = Command::new("cargo")
-        .current_dir(repo_root())
-        .args(["build", "-p", "yadiskd"])
-        .status()
-        .context("failed to run cargo build -p yadiskd")?;
-    if !build_status.success() {
-        anyhow::bail!("cargo build -p yadiskd failed with status {build_status}");
-    }
-    if let Some(candidate) = find_repo_daemon_binary() {
-        install_binary(&candidate, &local_bin)?;
-        return Ok(());
-    }
-    anyhow::bail!("failed to locate built yadiskd binary")
+    run_systemctl(&["daemon-reload"])
 }
 
-fn sync_user_service_unit_for_action(action: ServiceAction) -> Result<()> {
-    if !matches!(
-        action,
-        ServiceAction::Start | ServiceAction::Restart | ServiceAction::EnableAutostart
-    ) {
-        return Ok(());
+fn find_daemon_binary() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os(DAEMON_BIN_ENV) {
+        let path = PathBuf::from(path);
+        anyhow::ensure!(path.is_file(), "{DAEMON_BIN_ENV} points to a missing file");
+        return Ok(path);
     }
-    let binary = service_binary_path()?;
-    let unit_dir = dirs::config_dir()
-        .map(|base| base.join(USER_SERVICE_DIR))
-        .ok_or_else(|| anyhow::anyhow!("failed to resolve user config directory"))?;
-    std::fs::create_dir_all(&unit_dir)
-        .with_context(|| format!("failed to create {}", unit_dir.display()))?;
-    let unit_path = unit_dir.join(USER_SERVICE_NAME);
-    let template_path = repo_root().join(SERVICE_TEMPLATE_REL);
-    let unit_template = std::fs::read_to_string(&template_path)
-        .with_context(|| format!("failed to read {}", template_path.display()))?;
-    let unit_content = rewrite_exec_start(&unit_template, &binary);
-    let existing = std::fs::read_to_string(&unit_path).ok();
-    if existing.as_deref() == Some(unit_content.as_str()) {
-        return Ok(());
-    }
-    std::fs::write(&unit_path, unit_content)
-        .with_context(|| format!("failed to write {}", unit_path.display()))?;
-    let reload = Command::new("systemctl")
-        .args(["--user", "daemon-reload"])
+    let sibling = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(DAEMON_BIN_NAME))
+        .filter(|path| path.is_file());
+    find_program(DAEMON_BIN_NAME).or(sibling).with_context(|| {
+        tr("yadiskd is not installed. Install the package or run packaging/host/install-app.sh.")
+    })
+}
+
+fn run_systemctl(args: &[&str]) -> Result<()> {
+    let command = format!("systemctl --user {}", args.join(" "));
+    let output = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
         .output()
-        .context("failed to run systemctl --user daemon-reload")?;
-    if !reload.status.success() {
-        anyhow::bail!(
-            "systemctl --user daemon-reload failed: {}",
-            command_output(&reload)
-        );
+        .with_context(|| format!("failed to run {command}"))?;
+    if !output.status.success() {
+        anyhow::bail!("{command} failed: {}", command_output(&output));
     }
-    Ok(())
-}
-
-fn run_systemctl_action(action: ServiceAction) -> Result<Output> {
-    Command::new("systemctl")
-        .args(["--user", action.as_systemctl_action(), USER_SERVICE_NAME])
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to run systemctl --user {} {}",
-                action.as_systemctl_action(),
-                USER_SERVICE_NAME
-            )
-        })
-}
-
-fn bootstrap_user_service() -> Result<()> {
-    let binary = ensure_daemon_binary()?;
-    let unit_dir = dirs::config_dir()
-        .map(|base| base.join(USER_SERVICE_DIR))
-        .ok_or_else(|| anyhow::anyhow!("failed to resolve user config directory"))?;
-    std::fs::create_dir_all(&unit_dir)
-        .with_context(|| format!("failed to create {}", unit_dir.display()))?;
-    let unit_path = unit_dir.join(USER_SERVICE_NAME);
-
-    let template_path = repo_root().join(SERVICE_TEMPLATE_REL);
-    let unit_template = std::fs::read_to_string(&template_path)
-        .with_context(|| format!("failed to read {}", template_path.display()))?;
-    let unit_content = rewrite_exec_start(&unit_template, &binary);
-    std::fs::write(&unit_path, unit_content)
-        .with_context(|| format!("failed to write {}", unit_path.display()))?;
-
-    let reload = Command::new("systemctl")
-        .args(["--user", "daemon-reload"])
-        .output()
-        .context("failed to run systemctl --user daemon-reload")?;
-    if !reload.status.success() {
-        anyhow::bail!(
-            "systemctl --user daemon-reload failed: {}",
-            command_output(&reload)
-        );
-    }
-    Ok(())
-}
-
-fn ensure_daemon_binary() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var(DAEMON_BIN_ENV) {
-        let candidate = PathBuf::from(path);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        anyhow::bail!("{DAEMON_BIN_ENV} points to a missing file");
-    }
-
-    let local_bin = home_local_bin_path()?;
-    if local_bin.is_file() {
-        return Ok(local_bin);
-    }
-
-    if let Some(candidate) = find_repo_daemon_binary() {
-        install_binary(&candidate, &local_bin)?;
-        return Ok(local_bin);
-    }
-
-    let build_status = Command::new("cargo")
-        .current_dir(repo_root())
-        .args(["build", "-p", "yadiskd"])
-        .status()
-        .context("failed to run cargo build -p yadiskd")?;
-    if !build_status.success() {
-        anyhow::bail!("cargo build -p yadiskd failed with status {build_status}");
-    }
-
-    if let Some(candidate) = find_repo_daemon_binary() {
-        install_binary(&candidate, &local_bin)?;
-        return Ok(local_bin);
-    }
-
-    anyhow::bail!("failed to locate built yadiskd binary")
-}
-
-fn find_repo_daemon_binary() -> Option<PathBuf> {
-    let root = repo_root();
-    [
-        root.join("target/debug/yadiskd"),
-        root.join("target/release/yadiskd"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
-}
-
-fn install_binary(source: &Path, destination: &Path) -> Result<()> {
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    let temp_destination = destination.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::copy(source, &temp_destination).with_context(|| {
-        format!(
-            "failed to copy daemon binary from {} to {}",
-            source.display(),
-            temp_destination.display()
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp_destination, std::fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("failed to chmod {}", temp_destination.display()))?;
-    }
-    std::fs::rename(&temp_destination, destination).with_context(|| {
-        format!(
-            "failed to atomically replace daemon binary {} with {}",
-            destination.display(),
-            temp_destination.display()
-        )
-    })?;
     Ok(())
 }
 
 fn rewrite_exec_start(template: &str, binary: &Path) -> String {
-    let mut replaced = false;
-    let mut lines = Vec::new();
-    for line in template.lines() {
-        if line.trim_start().starts_with("ExecStart=") {
-            lines.push(format!("ExecStart={}", binary.display()));
-            replaced = true;
-        } else {
-            lines.push(line.to_string());
-        }
-    }
-    if !replaced {
-        lines.push(format!("ExecStart={}", binary.display()));
-    }
-    lines.join("\n") + "\n"
-}
-
-fn service_binary_path() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var(DAEMON_BIN_ENV) {
-        let candidate = PathBuf::from(path);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        anyhow::bail!("{DAEMON_BIN_ENV} points to a missing file");
-    }
-    home_local_bin_path()
+    let binary = binary
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        // systemd does not expand variables in the program path, so `$` stays.
+        .replace('%', "%%");
+    template
+        .lines()
+        .map(|line| {
+            if line.starts_with("ExecStart=") {
+                format!("ExecStart=\"{binary}\"\n")
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect()
 }
 
 fn oauth_env_path() -> Result<PathBuf> {
@@ -471,9 +302,10 @@ fn dotenv_candidate_paths() -> Vec<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         paths.push(cwd.join(".env"));
     }
-    let repo_env = repo_root().join(".env");
-    if !paths.contains(&repo_env) {
-        paths.push(repo_env);
+    if let Some(source_env) = source_root().map(|root| root.join(".env"))
+        && !paths.contains(&source_env)
+    {
+        paths.push(source_env);
     }
     paths
 }
@@ -554,24 +386,6 @@ fn quote_env_value(value: &str) -> String {
     )
 }
 
-fn home_local_bin_path() -> Result<PathBuf> {
-    let home =
-        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("failed to resolve home directory"))?;
-    Ok(home.join(".local/bin").join(LOCAL_BIN_NAME))
-}
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root exists")
-        .to_path_buf()
-}
-
-fn is_unit_not_found(output: &str) -> bool {
-    output.contains("Unit yadiskd.service not found")
-        || output.contains("unit yadiskd.service not found")
-}
-
 fn command_output(output: &Output) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -603,11 +417,11 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_exec_start_replaces_existing_line() {
-        let template = "[Service]\nExecStart=%h/.local/bin/yadiskd\nRestart=on-failure\n";
-        let rewritten = rewrite_exec_start(template, Path::new("/tmp/yadiskd"));
-        assert!(rewritten.contains("ExecStart=/tmp/yadiskd"));
-        assert!(!rewritten.contains("%h/.local/bin/yadiskd"));
+    fn unit_starts_the_given_binary() {
+        let unit = rewrite_exec_start(SERVICE_TEMPLATE, Path::new("/opt/my $apps/100%/yadiskd"));
+        assert!(unit.contains("\nExecStart=\"/opt/my $apps/100%%/yadiskd\"\n"));
+        assert_eq!(unit.matches("ExecStart=").count(), 1);
+        assert_eq!(unit.lines().count(), SERVICE_TEMPLATE.lines().count());
     }
 
     #[test]
@@ -661,12 +475,5 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn detects_missing_unit_message() {
-        assert!(is_unit_not_found(
-            "Failed to start yadiskd.service: Unit yadiskd.service not found."
-        ));
     }
 }
