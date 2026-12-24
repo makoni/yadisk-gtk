@@ -1,5 +1,6 @@
 mod control_client;
 mod diagnostics;
+mod flatpak;
 #[cfg(feature = "gtk-ui")]
 mod gtk_app;
 mod integration_control;

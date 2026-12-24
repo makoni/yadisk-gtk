@@ -219,6 +219,7 @@ pub struct ControlDbusService {
     auth_override: RwLock<Option<(String, String)>>,
     auth_session: RwLock<Option<AuthSession>>,
     integration_override: RwLock<Option<(String, String)>>,
+    quit: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 #[derive(Clone)]
@@ -250,7 +251,13 @@ impl ControlDbusService {
             auth_override: RwLock::new(None),
             auth_session: RwLock::new(None),
             integration_override: RwLock::new(None),
+            quit: None,
         }
+    }
+
+    pub fn with_quit(mut self, quit: tokio::sync::mpsc::UnboundedSender<()>) -> Self {
+        self.quit = Some(quit);
+        self
     }
 
     async fn daemon_status_tuple(&self) -> (String, String) {
@@ -386,6 +393,7 @@ impl Default for ControlDbusService {
             auth_override: RwLock::new(None),
             auth_session: RwLock::new(None),
             integration_override: RwLock::new(None),
+            quit: None,
         }
     }
 }
@@ -669,6 +677,14 @@ impl ControlDbusService {
         saved.map_err(|err| zbus::fdo::Error::Failed(format!("failed to save token: {err}")))?;
         self.finish_auth_session("authorized", "token saved").await;
         Ok(())
+    }
+
+    /// Stops the daemon. A systemd unit is not started again after this.
+    async fn quit(&self) -> zbus::fdo::Result<()> {
+        self.quit
+            .as_ref()
+            .and_then(|quit| quit.send(()).ok())
+            .ok_or_else(|| zbus::fdo::Error::Failed("the daemon cannot be stopped".into()))
     }
 
     async fn cancel_auth(&self) -> zbus::fdo::Result<()> {

@@ -272,6 +272,17 @@ everything: daemon, application, mount and the Files extension.
 If you used `install-app.sh` before, remove `~/.config/systemd/user/yadiskd.service` and
 `~/.local/bin/yadisk*`. Otherwise these older files are used instead of the package.
 
+### Flatpak
+
+```bash
+flatpak install flathub org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08
+flatpak-builder --user --install --force-clean ~/.cache/yadisk-flatpak packaging/flatpak/me.spaceinbox.yadisk.Gtk.json
+```
+
+It contains the daemon and the application. The FUSE mount and the Files extension cannot be part of
+a Flatpak. Do not run it together with an installed package. The build downloads the Rust
+dependencies, so the manifest is not ready for Flathub yet.
+
 ## Status
 
 Open problems are tracked in [issues](https://github.com/makoni/yadisk-gtk/issues).

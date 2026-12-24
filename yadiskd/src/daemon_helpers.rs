@@ -631,6 +631,24 @@ async fn move_materialized_path_to_trash(path: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if is_flatpak() {
+        // The folders inside are removed first. The portal only takes files.
+        if path.is_dir() {
+            return match tokio::fs::remove_dir(path).await {
+                // It still holds something that is not from the cloud.
+                Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+                result => Ok(result?),
+            };
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        return ashpd::desktop::trash::trash_file(&file)
+            .await
+            .with_context(|| format!("failed to move {} to the trash", path.display()));
+    }
+
     let owned = path.to_path_buf();
     let display = owned.display().to_string();
     tokio::task::spawn_blocking(move || trash::delete(&owned))

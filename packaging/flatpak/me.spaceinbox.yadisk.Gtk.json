@@ -1,14 +1,57 @@
 {
   "app-id": "me.spaceinbox.yadisk.Gtk",
   "runtime": "org.gnome.Platform",
-  "runtime-version": "47",
+  "runtime-version": "51",
   "sdk": "org.gnome.Sdk",
+  "sdk-extensions": [
+    "org.freedesktop.Sdk.Extension.rust-stable"
+  ],
   "command": "yadisk-ui",
   "finish-args": [
     "--share=network",
-    "--talk-name=org.freedesktop.portal.Desktop",
-    "--talk-name=org.freedesktop.portal.Secret",
-    "--talk-name=me.spaceinbox.yadisk.Sync1"
+    "--share=ipc",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--device=dri",
+    "--filesystem=~/Yandex Disk:create",
+    "--own-name=me.spaceinbox.yadisk.Sync1",
+    "--own-name=me.spaceinbox.yadisk.CloudProviders",
+    "--talk-name=org.kde.StatusNotifierWatcher",
+    "--talk-name=org.freedesktop.Notifications"
   ],
-  "modules": []
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin",
+    "build-args": [
+      "--share=network"
+    ],
+    "env": {
+      "CARGO_HOME": "/run/build/yadisk-gtk/cargo",
+      "CARGO_PROFILE_RELEASE_STRIP": "symbols"
+    }
+  },
+  "modules": [
+    {
+      "name": "yadisk-gtk",
+      "buildsystem": "simple",
+      "build-commands": [
+        "cargo build --release --locked -p yadiskd -p yadisk-ui",
+        "install -D -m 0755 -t /app/bin target/release/yadiskd target/release/yadisk-ui",
+        "install -D -m 0644 -t /app/share/applications packaging/share/applications/me.spaceinbox.yadisk.Gtk.desktop",
+        "install -D -m 0644 -t /app/share/metainfo packaging/share/metainfo/me.spaceinbox.yadisk.Gtk.metainfo.xml",
+        "install -D -m 0644 -t /app/share/icons/hicolor/scalable/apps packaging/icons/hicolor/scalable/apps/me.spaceinbox.yadisk.Gtk.svg",
+        "install -D -m 0644 -t /app/share/icons/hicolor/symbolic/apps packaging/icons/hicolor/symbolic/apps/me.spaceinbox.yadisk.Gtk-symbolic.svg"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "../..",
+          "skip": [
+            "target",
+            ".git",
+            ".env"
+          ]
+        }
+      ]
+    }
+  ]
 }

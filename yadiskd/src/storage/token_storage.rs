@@ -73,26 +73,26 @@ impl TokenStore for TokenStorage {
 }
 
 pub struct TokenStorage {
-    entry: Entry,
     backend: Backend,
 }
 
 enum Backend {
     Portal(PortalTokenStore),
-    Keyring,
+    Keyring(Entry),
 }
 
 impl TokenStorage {
     pub async fn new() -> Result<Self, StorageError> {
-        let entry = keyring_entry()?;
         let preference = secret_portal::portal_preference();
 
         if preference.use_portal() {
             match PortalTokenStore::new().await {
                 Ok(store) => {
-                    migrate_keyring_token(&entry, &store);
+                    // A sandbox usually has no access to the keyring.
+                    if let Ok(entry) = keyring_entry() {
+                        migrate_keyring_token(&entry, &store);
+                    }
                     return Ok(Self {
-                        entry,
                         backend: Backend::Portal(store),
                     });
                 }
@@ -105,8 +105,7 @@ impl TokenStorage {
         }
 
         Ok(Self {
-            entry,
-            backend: Backend::Keyring,
+            backend: Backend::Keyring(keyring_entry()?),
         })
     }
 
@@ -123,8 +122,8 @@ impl TokenStorage {
     fn write_raw_token(&self, raw: &str) -> Result<(), StorageError> {
         match &self.backend {
             Backend::Portal(store) => store.save_token(raw).map_err(StorageError::Portal),
-            Backend::Keyring => {
-                self.entry.set_password(raw)?;
+            Backend::Keyring(entry) => {
+                entry.set_password(raw)?;
                 Ok(())
             }
         }
@@ -152,7 +151,7 @@ impl TokenStorage {
                 PortalStoreError::TokenMissing => StorageError::TokenNotFound,
                 err => StorageError::Portal(err),
             }),
-            Backend::Keyring => match self.entry.get_password() {
+            Backend::Keyring(entry) => match entry.get_password() {
                 Ok(token) => Ok(token),
                 Err(KeyringError::NoEntry) => Err(StorageError::TokenNotFound),
                 Err(err) => Err(StorageError::KeyringError(err)),
@@ -164,7 +163,7 @@ impl TokenStorage {
     pub fn delete_token(&self) -> Result<(), StorageError> {
         match &self.backend {
             Backend::Portal(store) => store.delete_token().map_err(StorageError::Portal),
-            Backend::Keyring => match self.entry.delete_credential() {
+            Backend::Keyring(entry) => match entry.delete_credential() {
                 Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
                 Err(err) => Err(StorageError::KeyringError(err)),
             },

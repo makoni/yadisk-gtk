@@ -3,8 +3,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 use yadisk_integrations::components::{
-    EMBLEM_DIR, FUSE_BIN_NAME, FUSE_UNIT_NAME, NAUTILUS_LIB_NAME, nautilus_extension_dir,
-    nautilus_extension_dirs,
+    EMBLEM_DIR, FUSE_BIN_NAME, FUSE_UNIT_NAME, NAUTILUS_LIB_NAME, flatpak_note, is_flatpak,
+    nautilus_extension_dir, nautilus_extension_dirs,
 };
 use yadisk_integrations::i18n::tr;
 
@@ -18,6 +18,9 @@ const ICON_NAMES: [&str; 3] = [
 ];
 
 pub fn guided_install_instructions() -> Vec<String> {
+    if is_flatpak() {
+        return vec![flatpak_note()];
+    }
     let commands = guided_install_commands();
     vec![
         "Guided integration setup:".to_string(),
@@ -60,6 +63,7 @@ pub fn guided_install_commands() -> Vec<String> {
 }
 
 pub fn run_auto_install() -> Result<()> {
+    anyhow::ensure!(!is_flatpak(), flatpak_note());
     let root = source_root().with_context(|| {
         tr("The components are built from source, which was not found. Use Guided Install instead.")
     })?;

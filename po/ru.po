@@ -599,3 +599,12 @@ msgstr "Всё синхронизировано"
 
 msgid "Synchronization needs attention"
 msgstr "Синхронизация требует внимания"
+
+msgid "The Flatpak version cannot install components into Files. Use the deb, rpm or Arch Linux package for them."
+msgstr "Версия Flatpak не может устанавливать компоненты в «Файлы». Для них используйте пакет deb, rpm или Arch Linux."
+
+msgid "Keep the folder synchronized with Yandex Disk"
+msgstr "Синхронизация папки с Яндекс Диском"
+
+msgid "The desktop did not allow to change autostart"
+msgstr "Система не разрешила изменить автозапуск"

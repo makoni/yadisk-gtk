@@ -598,3 +598,12 @@ msgstr ""
 
 msgid "Synchronization needs attention"
 msgstr ""
+
+msgid "The Flatpak version cannot install components into Files. Use the deb, rpm or Arch Linux package for them."
+msgstr ""
+
+msgid "Keep the folder synchronized with Yandex Disk"
+msgstr ""
+
+msgid "The desktop did not allow to change autostart"
+msgstr ""

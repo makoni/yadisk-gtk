@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use yadisk_core::YadiskClient;
 #[cfg(test)]
 use yadisk_core::{ApiErrorClass, DiskInfo, OAuthClient};
+use yadisk_integrations::components::is_flatpak;
 use yadisk_integrations::i18n::tr;
 use yadisk_integrations::ids::{
     DBUS_NAME_CLOUD_PROVIDERS, DBUS_NAME_SYNC, DBUS_OBJECT_PATH_CONTROL, DBUS_OBJECT_PATH_SYNC,
@@ -170,6 +171,7 @@ impl DaemonRuntime {
             }
         );
 
+        let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<()>();
         let daemon_status = ControlDbusService::daemon_status_handle();
         let folder = Arc::new(SyncFolder::new(
             self.config.sync_root.clone(),
@@ -189,13 +191,13 @@ impl DaemonRuntime {
                     Arc::clone(&self.engine),
                     Arc::clone(&folder),
                     Arc::clone(&daemon_status),
-                ),
+                )
+                .with_quit(quit_tx.clone()),
             )?
             .build()
             .await
             .context("failed to start D-Bus object server")?;
 
-        let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<()>();
         let (tray_state_tx, tray_state_rx) = mpsc::unbounded_channel::<TraySyncState>();
         let shutdown = CancellationToken::new();
         let tray_handle = tokio::spawn(async move {
@@ -845,7 +847,7 @@ impl DaemonRuntime {
             }
             // Closed without a message if there is no tray.
             Some(()) = quit_rx.recv() => {
-                eprintln!("[yadiskd] quit requested from status tray");
+                eprintln!("[yadiskd] quit requested");
             }
         }
 

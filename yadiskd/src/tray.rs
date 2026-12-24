@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use ksni::TrayMethods;
 use tokio::sync::mpsc;
+use yadisk_integrations::components::is_flatpak;
 use yadisk_integrations::i18n::{product_name, sync_with_saved_language, tr};
 use yadisk_integrations::ids::{APP_ID_GTK, DBUS_NAME_SYNC};
 
@@ -43,7 +44,11 @@ pub async fn run_status_tray(
         quit_tx,
     };
     // The desktop may start its tray later than the daemon, or restart it.
-    let handle = tray.assume_sni_available(true).spawn().await?;
+    let handle = tray
+        .assume_sni_available(true)
+        .disable_dbus_name(is_flatpak())
+        .spawn()
+        .await?;
     while let Some(state) = states.recv().await {
         handle.update(|tray| tray.state = state).await;
     }
