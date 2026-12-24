@@ -985,6 +985,10 @@ impl SyncEngine {
     }
 
     pub async fn run_once(&self) -> Result<bool, EngineError> {
+        // The next listing asks for the account.
+        if !self.is_account_confirmed() {
+            return Ok(false);
+        }
         let (op, _running) = {
             let _structure = self.structure_lock.lock().await;
             let Some(started) = self.start_next_op().await? else {

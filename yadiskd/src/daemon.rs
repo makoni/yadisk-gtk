@@ -184,6 +184,7 @@ impl DaemonRuntime {
                 DBUS_OBJECT_PATH_CONTROL,
                 ControlDbusService::with_engine_and_status(
                     Arc::clone(&self.engine),
+                    Arc::clone(&folder),
                     Arc::clone(&daemon_status),
                 ),
             )?
@@ -203,7 +204,6 @@ impl DaemonRuntime {
         let sync_root_available = Arc::new(AtomicBool::new(
             is_sync_root_available(&self.config.sync_root).await,
         ));
-        let sync_root_generation = Arc::new(AtomicU64::new(0));
         let materialize_refresh_requested = Arc::new(AtomicBool::new(false));
         let cloud_sync_error = Arc::new(AtomicBool::new(false));
         let cloud_space_low = Arc::new(AtomicBool::new(false));
@@ -219,20 +219,20 @@ impl DaemonRuntime {
         let watcher_handle = if self.config.enable_local_watcher {
             let watcher_sync_root = self.config.sync_root.clone();
             let sync_root_available_watcher = Arc::clone(&sync_root_available);
-            let sync_root_generation_watcher = Arc::clone(&sync_root_generation);
+            let folder_watcher = Arc::clone(&folder);
             let shutdown_watcher = shutdown.child_token();
             Some(tokio::spawn(async move {
                 let mut watcher: Option<(
                     notify::RecommendedWatcher,
                     mpsc::UnboundedReceiver<LocalEvent>,
                 )> = None;
-                let mut watcher_generation = sync_root_generation_watcher.load(Ordering::SeqCst);
+                let mut watcher_generation = folder_watcher.generation.load(Ordering::SeqCst);
                 let mut warned = false;
                 loop {
                     if shutdown_watcher.is_cancelled() {
                         break;
                     }
-                    let current_generation = sync_root_generation_watcher.load(Ordering::SeqCst);
+                    let current_generation = folder_watcher.generation.load(Ordering::SeqCst);
                     if current_generation != watcher_generation {
                         watcher = None;
                         watcher_generation = current_generation;
@@ -284,7 +284,7 @@ impl DaemonRuntime {
                         },
                         _ = tokio::time::sleep(Duration::from_secs(1)) => {
                             if !sync_root_available_watcher.load(Ordering::SeqCst)
-                                || sync_root_generation_watcher.load(Ordering::SeqCst)
+                                || folder_watcher.generation.load(Ordering::SeqCst)
                                     != watcher_generation
                             {
                                 watcher = None;
@@ -506,7 +506,6 @@ impl DaemonRuntime {
         let engine_for_storage = Arc::clone(&self.engine);
         let storage_sync_root = self.config.sync_root.clone();
         let sync_root_available_storage = Arc::clone(&sync_root_available);
-        let sync_root_generation_storage = Arc::clone(&sync_root_generation);
         let folder_storage = Arc::clone(&folder);
         let materialize_refresh_requested_storage = Arc::clone(&materialize_refresh_requested);
         let shutdown_storage = shutdown.child_token();
@@ -541,7 +540,7 @@ impl DaemonRuntime {
                         }
                         folder_storage.events_enabled.store(false, Ordering::SeqCst);
                         materialize_refresh_requested_storage.store(true, Ordering::SeqCst);
-                        sync_root_generation_storage.fetch_add(1, Ordering::SeqCst);
+                        folder_storage.generation.fetch_add(1, Ordering::SeqCst);
                         if let Err(err) = engine_for_storage.requeue_orphaned_work().await {
                             eprintln!("[yadiskd] failed to resume interrupted work: {err}");
                         }
@@ -668,6 +667,8 @@ impl DaemonRuntime {
                         ("error", "sync root unavailable")
                     } else if !network_ready {
                         ("offline", "network unavailable")
+                    } else if engine_for_signals.auth_status() == AuthStatus::OtherAccount {
+                        ("error", "another account")
                     } else if cloud_space_warn {
                         ("running", "cloud space low")
                     } else {

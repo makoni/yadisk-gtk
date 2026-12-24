@@ -563,3 +563,24 @@ msgstr "Компоненты собираются из исходного код
 
 msgid "Retry Sync"
 msgstr "Повторить синхронизацию"
+
+msgid "The files here belong to another account. Synchronization is paused."
+msgstr "Файлы здесь принадлежат другому аккаунту. Синхронизация приостановлена."
+
+msgid "Paused: another account is signed in"
+msgstr "Приостановлено: выполнен вход в другой аккаунт"
+
+msgid "Use This Account"
+msgstr "Перейти на этот аккаунт"
+
+msgid "Use this account?"
+msgstr "Перейти на этот аккаунт?"
+
+msgid "The files of the previous account stay on this computer in a separate folder. Changes that were not uploaded remain only there. To go on with the previous account, log out and sign in to it."
+msgstr "Файлы прежнего аккаунта останутся на этом компьютере в отдельной папке. Незагруженные изменения сохранятся только там. Чтобы продолжить с прежним аккаунтом, выйдите и войдите в него."
+
+msgid "Account changed"
+msgstr "Аккаунт изменён"
+
+msgid "Files of the previous account were moved to:"
+msgstr "Файлы прежнего аккаунта перемещены в папку:"

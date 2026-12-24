@@ -27,6 +27,7 @@ use crate::ui_model::UiModel;
 
 const ACTION_AUTH_START: &str = "action-auth-start";
 const ACTION_AUTH_CANCEL: &str = "action-auth-cancel";
+const ACTION_SWITCH_ACCOUNT: &str = "action-switch-account";
 const ACTION_LOGOUT: &str = "action-logout";
 const ACTION_DAEMON_START: &str = "action-daemon-start";
 const ACTION_DAEMON_STOP: &str = "action-daemon-stop";
@@ -117,6 +118,7 @@ struct Widgets {
     auth_start_button: gtk4::Button,
     auth_cancel_button: gtk4::Button,
     auth_logout_button: gtk4::Button,
+    auth_switch_button: gtk4::Button,
     autostart_enable_button: gtk4::Button,
     autostart_disable_button: gtk4::Button,
     integration_guided_commands: Rc<RefCell<Option<Vec<String>>>>,
@@ -278,7 +280,10 @@ fn build_pages(
     btn_logout.add_css_class("destructive-action");
     account_actions.append(&btn_auth_start);
     account_actions.append(&btn_auth_cancel);
+    let btn_switch = gtk4::Button::with_label(tr("Use This Account").as_str());
+    btn_switch.set_widget_name(ACTION_SWITCH_ACCOUNT);
     account_actions.append(&btn_logout);
+    account_actions.append(&btn_switch);
     auth_card.append(&account_actions);
     welcome_content.append(&auth_card);
     welcome_content.append(&note_card(
@@ -440,6 +445,7 @@ fn build_pages(
         auth_start_button: btn_auth_start,
         auth_cancel_button: btn_auth_cancel,
         auth_logout_button: btn_logout,
+        auth_switch_button: btn_switch,
         autostart_enable_button: btn_auto_on,
         autostart_disable_button: btn_auto_off,
         integration_guided_commands: Rc::new(RefCell::new(None)),
@@ -742,6 +748,52 @@ fn wire_actions(
                         ControlClient::connect_or_start()?.logout()
                     });
                 }
+            });
+            dialog.present();
+        });
+    }
+    if let Some(button) = find_button(stack, ACTION_SWITCH_ACCOUNT) {
+        let widgets = Rc::clone(&widgets);
+        let window = window.clone();
+        button.connect_clicked(move |_| {
+            let dialog = libadwaita::MessageDialog::builder()
+                .transient_for(&window)
+                .heading(tr("Use this account?").as_str())
+                .body(tr("The files of the previous account stay on this computer in a separate folder. Changes that were not uploaded remain only there. To go on with the previous account, log out and sign in to it.").as_str())
+                .build();
+            dialog.add_response("cancel", tr("Cancel").as_str());
+            dialog.add_response("switch", tr("Use This Account").as_str());
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_close_response("cancel");
+            let widgets = Rc::clone(&widgets);
+            let window = window.clone();
+            dialog.connect_response(Some("switch"), move |dialog, _| {
+                dialog.hide();
+                let widgets = Rc::clone(&widgets);
+                let window = window.clone();
+                spawn_blocking(
+                    || {
+                        ControlClient::connect()
+                            .and_then(|client| client.use_current_account())
+                            .map_err(|err| format!("{err:#}"))
+                    },
+                    move |result| {
+                        match result {
+                            Ok(kept) => show_text_dialog(
+                                &window,
+                                tr("Account changed").as_str(),
+                                &format!(
+                                    "{}\n{kept}",
+                                    tr("Files of the previous account were moved to:")
+                                ),
+                            ),
+                            Err(err) => {
+                                show_text_dialog(&window, tr("Action failed").as_str(), &err)
+                            }
+                        }
+                        refresh_ui_async(&widgets);
+                    },
+                );
             });
             dialog.present();
         });
@@ -1591,6 +1643,7 @@ enum AuthActionState {
     Unauthorized,
     Authorizing,
     Authorized,
+    OtherAccount,
     Error,
     Unknown,
 }
@@ -1608,6 +1661,7 @@ fn auth_action_state(model: &UiModel) -> AuthActionState {
             "authorized" => AuthActionState::Authorized,
             "pending" => AuthActionState::Authorizing,
             "unauthorized" | "cancelled" => AuthActionState::Unauthorized,
+            "error" if control.auth_message == "another account" => AuthActionState::OtherAccount,
             "error" => AuthActionState::Error,
             _ => AuthActionState::Unknown,
         };
@@ -1631,7 +1685,11 @@ fn autostart_action_state(autostart: &str) -> AutostartActionState {
 }
 
 fn apply_action_visibility(widgets: &Widgets, model: &UiModel) {
-    match auth_action_state(model) {
+    let auth_state = auth_action_state(model);
+    widgets
+        .auth_switch_button
+        .set_visible(auth_state == AuthActionState::OtherAccount);
+    match auth_state {
         AuthActionState::Unauthorized => {
             widgets.auth_start_button.set_visible(true);
             widgets.auth_cancel_button.set_visible(false);
@@ -1642,7 +1700,7 @@ fn apply_action_visibility(widgets: &Widgets, model: &UiModel) {
             widgets.auth_cancel_button.set_visible(true);
             widgets.auth_logout_button.set_visible(false);
         }
-        AuthActionState::Authorized => {
+        AuthActionState::Authorized | AuthActionState::OtherAccount => {
             widgets.auth_start_button.set_visible(false);
             widgets.auth_cancel_button.set_visible(false);
             widgets.auth_logout_button.set_visible(true);

@@ -107,6 +107,31 @@ impl IndexStore {
         Ok(())
     }
 
+    /// Empties the index and notes the account it is for from now on.
+    pub async fn clear_for_account(&self, key: &str, uid: &str) -> Result<(), IndexError> {
+        let mut tx = self.pool.begin().await?;
+        for table in [
+            "ops_queue",
+            "conflicts",
+            "local_files",
+            "states",
+            "items",
+            "sync_cursor",
+            "sync_meta",
+        ] {
+            sqlx::query(&format!("DELETE FROM {table}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("INSERT INTO sync_meta (key, value) VALUES (?1, ?2)")
+            .bind(key)
+            .bind(uid)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn get_meta(&self, key: &str) -> Result<Option<String>, IndexError> {
         let row = sqlx::query("SELECT value FROM sync_meta WHERE key = ?1")
             .bind(key)

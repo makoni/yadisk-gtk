@@ -109,6 +109,15 @@ impl ControlClient {
         })
     }
 
+    /// Returns the folder where the files of the previous account are kept.
+    pub fn use_current_account(&self) -> Result<String> {
+        self.with_proxy(CONTROL_SUBMIT_AUTH_TIMEOUT, |proxy| {
+            proxy
+                .call("UseCurrentAccount", &())
+                .context("UseCurrentAccount failed")
+        })
+    }
+
     fn with_proxy<T>(
         &self,
         timeout: Duration,

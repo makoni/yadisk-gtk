@@ -24,6 +24,7 @@ pub struct RemoteState {
     pub failures: HashMap<&'static str, u16>,
     pub log: Vec<String>,
     pub delay: Duration,
+    pub uid: Option<&'static str>,
 }
 
 impl RemoteState {
@@ -82,7 +83,7 @@ impl FakeDisk {
         if let Some(status) = disk
             .failures
             .iter()
-            .find(|(key, _)| format!("{} {route}", request.method).contains(*key))
+            .find(|(key, _)| format!("{} {route} ", request.method).contains(*key))
             .map(|(_, status)| *status)
         {
             return ResponseTemplate::new(status);
@@ -158,6 +159,10 @@ impl FakeDisk {
             ("GET", "/v1/disk/resources") if disk.entries.contains_key(&path) => {
                 ResponseTemplate::new(200).set_body_json(disk.describe(&path))
             }
+            ("GET", "/v1/disk") => ResponseTemplate::new(200).set_body_json(json!({
+                "total_space": 1u64 << 40, "used_space": 0,
+                "user": disk.uid.map(|uid| json!({"uid": uid})),
+            })),
             _ => not_found,
         }
     }

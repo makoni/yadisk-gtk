@@ -394,6 +394,32 @@ pub struct DiskInfo {
     pub is_paid: bool,
     #[serde(default)]
     pub max_file_size: Option<u64>,
+    #[serde(default)]
+    pub user: Option<DiskUser>,
+}
+
+/// The owner of the disk.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DiskUser {
+    #[serde(default, deserialize_with = "string_or_number")]
+    pub uid: Option<String>,
+}
+
+fn string_or_number<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Uid {
+        Text(String),
+        Number(u64),
+    }
+    Ok(
+        Option::<Uid>::deserialize(deserializer)?.map(|uid| match uid {
+            Uid::Text(text) => text,
+            Uid::Number(number) => number.to_string(),
+        }),
+    )
 }
 
 fn parse_retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u64> {

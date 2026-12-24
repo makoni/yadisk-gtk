@@ -214,6 +214,7 @@ fn map_engine_error(err: EngineError) -> zbus::fdo::Error {
 
 pub struct ControlDbusService {
     backend: Option<Arc<SyncEngine>>,
+    folder: Arc<SyncFolder>,
     daemon_status: Arc<RwLock<(String, String)>>,
     auth_override: RwLock<Option<(String, String)>>,
     auth_session: RwLock<Option<AuthSession>>,
@@ -234,15 +235,17 @@ impl ControlDbusService {
     }
 
     pub fn with_engine(engine: Arc<SyncEngine>) -> Self {
-        Self::with_engine_and_status(engine, Self::daemon_status_handle())
+        Self::with_engine_and_status(engine, Arc::default(), Self::daemon_status_handle())
     }
 
     pub fn with_engine_and_status(
         engine: Arc<SyncEngine>,
+        folder: Arc<SyncFolder>,
         daemon_status: Arc<RwLock<(String, String)>>,
     ) -> Self {
         Self {
             backend: Some(engine),
+            folder,
             daemon_status,
             auth_override: RwLock::new(None),
             auth_session: RwLock::new(None),
@@ -275,6 +278,7 @@ impl ControlDbusService {
             AuthStatus::SignedOut => ("unauthorized", "token is missing"),
             AuthStatus::Rejected => ("error", "token rejected"),
             AuthStatus::StorageUnavailable => ("error", "token storage unavailable"),
+            AuthStatus::OtherAccount => ("error", "another account"),
         };
         (state.to_string(), message.to_string())
     }
@@ -377,6 +381,7 @@ impl Default for ControlDbusService {
     fn default() -> Self {
         Self {
             backend: None,
+            folder: Arc::default(),
             daemon_status: Self::daemon_status_handle(),
             auth_override: RwLock::new(None),
             auth_session: RwLock::new(None),
@@ -685,6 +690,20 @@ impl ControlDbusService {
         storage
             .delete_token()
             .map_err(|err| zbus::fdo::Error::Failed(format!("logout failed: {err}")))
+    }
+
+    /// Starts over with the account the user is signed in to and returns the
+    /// folder where the files of the previous one are kept.
+    async fn use_current_account(&self) -> zbus::fdo::Result<String> {
+        let engine = self
+            .backend
+            .as_ref()
+            .ok_or_else(|| zbus::fdo::Error::Failed("sync engine is not available".into()))?;
+        self.folder
+            .switch_account(engine)
+            .await
+            .map(|kept| kept.to_string_lossy().into_owned())
+            .map_err(|err| zbus::fdo::Error::Failed(format!("{err:#}")))
     }
 
     async fn get_auth_start_url(&self) -> zbus::fdo::Result<String> {

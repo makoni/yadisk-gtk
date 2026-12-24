@@ -28,6 +28,7 @@ enum CliMode {
     StartAuth,
     CancelAuth,
     Logout,
+    UseCurrentAccount,
     StartDaemon,
     StopDaemon,
     RestartDaemon,
@@ -58,6 +59,7 @@ where
             "--start-auth" => CliMode::StartAuth,
             "--cancel-auth" => CliMode::CancelAuth,
             "--logout" => CliMode::Logout,
+            "--use-current-account" => CliMode::UseCurrentAccount,
             "--start-daemon" => CliMode::StartDaemon,
             "--stop-daemon" => CliMode::StopDaemon,
             "--restart-daemon" => CliMode::RestartDaemon,
@@ -150,6 +152,10 @@ fn main() -> anyhow::Result<()> {
         CliMode::StartAuth => start_auth_via_control()?,
         CliMode::CancelAuth => ControlClient::connect()?.cancel_auth()?,
         CliMode::Logout => ControlClient::connect_or_start()?.logout()?,
+        CliMode::UseCurrentAccount => println!(
+            "Files of the previous account were moved to: {}",
+            ControlClient::connect()?.use_current_account()?
+        ),
         CliMode::StartDaemon
         | CliMode::StopDaemon
         | CliMode::RestartDaemon
@@ -259,7 +265,7 @@ fn run_post_auth_steps_cli() {
 
 fn print_help() {
     println!(
-        "Usage: yadisk-ui [--status | --start-auth | --cancel-auth | --logout | --start-daemon | --stop-daemon | --restart-daemon | --enable-autostart | --disable-autostart | --check-integrations | --install-integrations-guided | --install-integrations-auto | --show-settings | --diagnostics | --gtk | --tab-welcome | --tab-sync | --tab-integrations | --tab-settings | --tab-diagnostics]\n(note: in default build with no flags, GTK window starts)"
+        "Usage: yadisk-ui [--status | --start-auth | --cancel-auth | --logout | --use-current-account | --start-daemon | --stop-daemon | --restart-daemon | --enable-autostart | --disable-autostart | --check-integrations | --install-integrations-guided | --install-integrations-auto | --show-settings | --diagnostics | --gtk | --tab-welcome | --tab-sync | --tab-integrations | --tab-settings | --tab-diagnostics]\n(note: in default build with no flags, GTK window starts)"
     );
 }
 
