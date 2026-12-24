@@ -1,0 +1,584 @@
+//! Regression tests for the whole local path: real file system events, the
+//! watcher, the queue and materialization, against a small stateful fake disk.
+
+use super::*;
+use crate::sync::index::{ItemInput, ItemType};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::any};
+
+#[derive(Clone)]
+struct RemoteEntry {
+    id: u32,
+    /// `None` for folders.
+    content: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct RemoteState {
+    origin: String,
+    entries: BTreeMap<String, RemoteEntry>,
+    trash: Vec<String>,
+    next_id: u32,
+    /// Status returned for any request whose path contains the key.
+    failures: HashMap<&'static str, u16>,
+    log: Vec<String>,
+}
+
+impl RemoteState {
+    fn put(&mut self, path: &str, content: Option<&[u8]>) {
+        self.next_id += 1;
+        let id = self.entries.get(path).map_or(self.next_id, |e| e.id);
+        let content = content.map(<[u8]>::to_vec);
+        self.entries
+            .insert(path.into(), RemoteEntry { id, content });
+    }
+
+    fn subtree(&self, path: &str) -> Vec<String> {
+        self.entries
+            .keys()
+            .filter(|p| *p == path || p.starts_with(&format!("{path}/")))
+            .cloned()
+            .collect()
+    }
+
+    fn describe(&self, path: &str) -> serde_json::Value {
+        let entry = &self.entries[path];
+        json!({
+            "path": path,
+            "name": path.rsplit('/').next().unwrap(),
+            "type": if entry.content.is_some() { "file" } else { "dir" },
+            "size": entry.content.as_ref().map(Vec::len),
+            "modified": "2024-01-01T00:00:00Z",
+            "resource_id": format!("rid-{}", entry.id),
+            "md5": entry.content.as_ref().map(|c| format!("{:x}", md5::compute(c))),
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeDisk(Arc<Mutex<RemoteState>>);
+
+impl Respond for FakeDisk {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let mut disk = self.0.lock().unwrap();
+        let query: HashMap<String, String> = request.url.query_pairs().into_owned().collect();
+        let path = query.get("path").cloned().unwrap_or_default();
+        let route = request.url.path().to_string();
+        disk.log.push(format!("{} {route} {path}", request.method));
+        if let Some(status) = disk
+            .failures
+            .iter()
+            .find(|(key, _)| route.contains(*key))
+            .map(|(_, status)| *status)
+        {
+            return ResponseTemplate::new(status);
+        }
+        let not_found = ResponseTemplate::new(404);
+        let origin = disk.origin.clone();
+        let link = |href: String| json!({"href": href, "method": "GET", "templated": false});
+
+        match (request.method.as_str(), route.as_str()) {
+            ("PUT", "/v1/disk/resources/move") => {
+                let from = &query["from"];
+                let moved = disk.subtree(from);
+                if moved.is_empty() {
+                    return not_found;
+                }
+                for old in moved {
+                    let entry = disk.entries.remove(&old).unwrap();
+                    disk.entries.insert(old.replacen(from, &path, 1), entry);
+                }
+                ResponseTemplate::new(201).set_body_json(link(origin))
+            }
+            ("DELETE", "/v1/disk/resources") => {
+                assert!(!query.contains_key("permanently"));
+                let removed = disk.subtree(&path);
+                if removed.is_empty() {
+                    return not_found;
+                }
+                for old in removed {
+                    disk.entries.remove(&old);
+                    disk.trash.push(old);
+                }
+                ResponseTemplate::new(204)
+            }
+            ("PUT", "/v1/disk/resources") => {
+                disk.put(&path, None);
+                ResponseTemplate::new(201).set_body_json(link(origin))
+            }
+            ("GET", "/v1/disk/resources/upload" | "/v1/disk/resources/download") => {
+                let mut href = url::Url::parse(&format!("{origin}/content")).unwrap();
+                href.query_pairs_mut().append_pair("path", &path);
+                ResponseTemplate::new(200).set_body_json(link(href.into()))
+            }
+            ("PUT", "/content") => {
+                disk.put(&path, Some(&request.body));
+                ResponseTemplate::new(201)
+            }
+            ("GET", "/content") => match disk.entries.get(&path) {
+                Some(entry) => {
+                    ResponseTemplate::new(200).set_body_bytes(entry.content.clone().unwrap())
+                }
+                None => not_found,
+            },
+            ("GET", "/v1/disk/resources") if query.contains_key("limit") => {
+                let parent = path.trim_end_matches('/');
+                let items: Vec<_> = disk
+                    .entries
+                    .keys()
+                    .filter(|p| p.rsplit_once('/').unwrap().0 == parent)
+                    .map(|p| disk.describe(p))
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({"_embedded": {
+                    "limit": 100, "offset": 0, "total": items.len(), "items": items,
+                }}))
+            }
+            ("GET", "/v1/disk/resources") if disk.entries.contains_key(&path) => {
+                ResponseTemplate::new(200).set_body_json(disk.describe(&path))
+            }
+            _ => not_found,
+        }
+    }
+}
+
+struct Harness {
+    disk: FakeDisk,
+    _server: MockServer,
+    engine: SyncEngine,
+    index: IndexStore,
+    sync: tempfile::TempDir,
+    cache: tempfile::TempDir,
+    trash: tempfile::TempDir,
+    _trash_guard: TestTrashDirGuard,
+    history: MaterializeHistory,
+    seen: HashMap<String, (u64, u128)>,
+    watcher: Option<(
+        notify::RecommendedWatcher,
+        mpsc::UnboundedReceiver<LocalEvent>,
+    )>,
+}
+
+/// The test trash location is global, so these tests take turns.
+static SERIAL: AsyncMutex<()> = AsyncMutex::const_new(());
+
+impl Harness {
+    /// Starts from a disk whose listing is already indexed and materialized.
+    async fn start(remote: &[(&str, Option<&[u8]>)]) -> Self {
+        let disk = FakeDisk::default();
+        for (path, content) in remote {
+            disk.0.lock().unwrap().put(path, *content);
+        }
+        let server = MockServer::start().await;
+        disk.0.lock().unwrap().origin = server.uri();
+        Mock::given(any())
+            .respond_with(disk.clone())
+            .mount(&server)
+            .await;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let index = IndexStore::from_pool(pool);
+        index.init().await.unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let trash = tempfile::tempdir().unwrap();
+        let mut harness = Self {
+            engine: SyncEngine::new(
+                YadiskClient::with_base_url(&server.uri(), "token").unwrap(),
+                index.clone(),
+                cache.path().to_path_buf(),
+            ),
+            disk,
+            _server: server,
+            index,
+            sync: tempfile::tempdir().unwrap(),
+            cache,
+            _trash_guard: install_test_trash_dir(trash.path().to_path_buf()),
+            trash,
+            history: MaterializeHistory::default(),
+            seen: HashMap::new(),
+            watcher: None,
+        };
+        harness.poll().await;
+        harness.materialize().await;
+        harness.watcher = Some(start_notify_watcher(harness.sync.path()).unwrap());
+        harness
+    }
+
+    fn local(&self, path: &str) -> PathBuf {
+        self.sync.path().join(path)
+    }
+
+    fn rename(&self, from: &str, to: &str) {
+        std::fs::rename(self.local(from), self.local(to)).unwrap();
+    }
+
+    fn remote(&self) -> Vec<(String, Option<Vec<u8>>)> {
+        let disk = self.disk.0.lock().unwrap();
+        disk.entries
+            .iter()
+            .map(|(path, entry)| (path.clone(), entry.content.clone()))
+            .collect()
+    }
+
+    fn remote_trash(&self) -> Vec<String> {
+        self.disk.0.lock().unwrap().trash.clone()
+    }
+
+    fn fail(&self, route: &'static str, status: Option<u16>) {
+        let mut disk = self.disk.0.lock().unwrap();
+        match status {
+            Some(status) => disk.failures.insert(route, status),
+            None => disk.failures.remove(route),
+        };
+    }
+
+    async fn poll(&self) {
+        self.engine
+            .sync_directory_incremental("disk:/")
+            .await
+            .unwrap();
+    }
+
+    async fn materialize(&mut self) {
+        let (sync, cache) = (self.sync.path(), self.cache.path());
+        materialize_sync_tree(&self.engine, sync, cache, "disk:/", &mut self.history)
+            .await
+            .unwrap();
+        let current = collect_materialized_local_paths(&self.engine, sync, "disk:/")
+            .await
+            .unwrap();
+        let removable = self.history.finish_pass(current);
+        prune_removed_materialized_paths(&removable, &self.history.materialized, sync, cache)
+            .await
+            .unwrap();
+    }
+
+    async fn events(&mut self) {
+        let (_, rx) = self.watcher.as_mut().unwrap();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(120), rx.recv()).await
+        {
+            handle_local_event(
+                &self.engine,
+                self.sync.path(),
+                self.cache.path(),
+                "disk:/",
+                &mut self.seen,
+                event,
+            )
+            .await;
+        }
+    }
+
+    async fn work(&self) {
+        while !matches!(self.engine.run_once().await, Ok(false)) {}
+    }
+
+    /// Several full rounds of everything the daemon does in the background.
+    async fn settle(&mut self) {
+        for _ in 0..3 {
+            self.events().await;
+            self.work().await;
+            self.poll().await;
+            self.materialize().await;
+        }
+    }
+
+    async fn download(&mut self, path: &str) {
+        self.engine.enqueue_download(path).await.unwrap();
+        self.work().await;
+        self.materialize().await;
+        self.events().await;
+        self.work().await;
+    }
+}
+
+fn file(path: &str, content: &[u8]) -> (String, Option<Vec<u8>>) {
+    (path.to_string(), Some(content.to_vec()))
+}
+
+fn dir(path: &str) -> (String, Option<Vec<u8>>) {
+    (path.to_string(), None)
+}
+
+#[tokio::test]
+async fn renaming_cloud_only_file_moves_it_remotely() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
+    h.rename("a.txt", "b.txt");
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/b.txt", b"cloud")]);
+    assert!(h.remote_trash().is_empty());
+    assert!(h.local("b.txt").exists() && !h.local("a.txt").exists());
+}
+
+#[tokio::test]
+async fn renaming_folder_keeps_cloud_only_content() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[
+        ("disk:/Docs", None),
+        ("disk:/Docs/Sub", None),
+        ("disk:/Docs/Sub/a.txt", Some(b"cloud")),
+        ("disk:/Docs2x.txt", Some(b"sibling")),
+    ])
+    .await;
+    h.rename("Docs", "Docs2");
+    h.settle().await;
+    assert_eq!(
+        h.remote(),
+        [
+            dir("disk:/Docs2"),
+            dir("disk:/Docs2/Sub"),
+            file("disk:/Docs2/Sub/a.txt", b"cloud"),
+            file("disk:/Docs2x.txt", b"sibling"),
+        ]
+    );
+    assert!(h.remote_trash().is_empty());
+    assert!(h.local("Docs2/Sub/a.txt").exists() && !h.local("Docs").exists());
+}
+
+#[tokio::test]
+async fn rename_survives_poll_and_materialize_before_it_reaches_the_server() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
+    h.rename("a.txt", "b.txt");
+    // The daemon may look at the folder before it receives the event.
+    h.materialize().await;
+    assert!(!h.local("a.txt").exists());
+    h.events().await;
+    for _ in 0..3 {
+        h.poll().await;
+        h.materialize().await;
+    }
+    assert!(h.local("b.txt").exists() && !h.local("a.txt").exists());
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/b.txt", b"cloud")]);
+}
+
+#[tokio::test]
+async fn chained_and_swapped_renames_reach_the_server_in_order() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"A")), ("disk:/b.txt", Some(b"B"))]).await;
+    h.rename("a.txt", "tmp.txt");
+    h.rename("b.txt", "a.txt");
+    h.rename("tmp.txt", "b.txt");
+    h.settle().await;
+    assert_eq!(
+        h.remote(),
+        [file("disk:/a.txt", b"B"), file("disk:/b.txt", b"A")]
+    );
+}
+
+#[tokio::test]
+async fn server_error_delays_rename_without_losing_it() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
+    h.fail("/move", Some(503));
+    h.rename("a.txt", "b.txt");
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"cloud")]);
+    assert!(h.local("b.txt").exists() && !h.local("a.txt").exists());
+
+    h.fail("/move", None);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/b.txt", b"cloud")]);
+}
+
+#[tokio::test]
+async fn rejected_rename_restores_the_old_name_with_content() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
+    h.download("disk:/a.txt").await;
+    h.fail("/move", Some(403));
+    h.rename("a.txt", "b.txt");
+    h.events().await;
+    h.materialize().await;
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"cloud")]);
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"cloud");
+    assert!(!h.local("b.txt").exists());
+}
+
+#[tokio::test]
+async fn new_file_renamed_before_upload_is_uploaded_once() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[]).await;
+    std::fs::write(h.local("draft.txt"), b"text").unwrap();
+    h.events().await;
+    h.rename("draft.txt", "final.txt");
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/final.txt", b"text")]);
+    assert_eq!(std::fs::read(h.local("final.txt")).unwrap(), b"text");
+}
+
+#[tokio::test]
+async fn saving_through_temporary_file_updates_the_target() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"old"))]).await;
+    h.download("disk:/a.txt").await;
+    std::fs::write(h.local("a.txt.new"), b"new").unwrap();
+    h.rename("a.txt.new", "a.txt");
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"new")]);
+    assert!(h.engine.list_conflicts().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn saving_with_backup_rename_keeps_the_new_content() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"old"))]).await;
+    h.download("disk:/a.txt").await;
+    h.rename("a.txt", "a.txt~");
+    std::fs::write(h.local("a.txt"), b"new").unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"new")]);
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn moving_file_out_of_the_folder_puts_it_in_the_remote_trash() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::rename(h.local("a.txt"), outside.path().join("a.txt")).unwrap();
+    h.settle().await;
+    assert!(h.remote().is_empty());
+    assert_eq!(h.remote_trash(), ["disk:/a.txt"]);
+    assert!(!h.local("a.txt").exists());
+}
+
+#[tokio::test]
+async fn remote_rename_keeps_cached_content() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
+    h.download("disk:/a.txt").await;
+    {
+        let mut disk = h.disk.0.lock().unwrap();
+        let entry = disk.entries.remove("disk:/a.txt").unwrap();
+        disk.entries.insert("disk:/b.txt".into(), entry);
+    }
+    h.poll().await;
+    h.materialize().await;
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/b.txt", b"cloud")]);
+    assert_eq!(std::fs::read(h.local("b.txt")).unwrap(), b"cloud");
+}
+
+#[tokio::test]
+async fn placeholder_of_failed_download_does_not_replace_remote_file() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
+    h.fail("/download", Some(500));
+    h.engine.enqueue_download("disk:/a.txt").await.unwrap();
+    h.work().await;
+    h.rename("a.txt", "b.txt");
+    h.settle().await;
+    // Rewriting the placeholder's metadata also produces an upload event.
+    std::fs::File::create(h.local("b.txt")).unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/b.txt", b"cloud")]);
+}
+
+async fn assert_new_file_survives_failed_upload(status: u16) {
+    let mut h = Harness::start(&[]).await;
+    h.fail("/upload", Some(status));
+    std::fs::write(h.local("new.txt"), b"precious").unwrap();
+    h.events().await;
+    let _ = h.engine.run_once().await;
+    for _ in 0..3 {
+        h.poll().await;
+        h.materialize().await;
+    }
+    assert_eq!(std::fs::read(h.local("new.txt")).unwrap(), b"precious");
+    assert_eq!(std::fs::read_dir(h.trash.path()).unwrap().count(), 0);
+
+    h.fail("/upload", None);
+    if status == 503 {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    } else {
+        // Permanent failures are not retried, but the next edit has to work.
+        std::fs::write(h.local("new.txt"), b"precious!").unwrap();
+    }
+    h.settle().await;
+    let expected = std::fs::read(h.local("new.txt")).unwrap();
+    assert_eq!(h.remote(), [file("disk:/new.txt", &expected)]);
+}
+
+#[tokio::test]
+async fn new_file_survives_temporary_upload_failure() {
+    let _serial = SERIAL.lock().await;
+    assert_new_file_survives_failed_upload(503).await;
+}
+
+#[tokio::test]
+async fn new_file_survives_permanent_upload_failure() {
+    let _serial = SERIAL.lock().await;
+    assert_new_file_survives_failed_upload(507).await;
+}
+
+#[tokio::test]
+async fn edited_file_deleted_remotely_is_not_trashed_before_upload() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"old"))]).await;
+    h.download("disk:/a.txt").await;
+    std::fs::write(h.local("a.txt"), b"edited").unwrap();
+    h.events().await;
+    h.disk.0.lock().unwrap().entries.clear();
+    for _ in 0..3 {
+        h.poll().await;
+        h.materialize().await;
+    }
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"edited");
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"edited")]);
+}
+
+#[tokio::test]
+async fn unchanged_file_deleted_remotely_is_still_removed_locally() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
+    h.download("disk:/a.txt").await;
+    h.disk.0.lock().unwrap().entries.clear();
+    h.settle().await;
+    assert!(!h.local("a.txt").exists());
+    assert!(h.trash.path().join("a.txt").exists());
+}
+
+#[tokio::test]
+async fn relocate_tree_moves_queued_work_and_leaves_similar_paths() {
+    let _serial = SERIAL.lock().await;
+    let h = Harness::start(&[]).await;
+    for path in ["disk:/Docs/a", "disk:/docs/b", "disk:/Docs_/c"] {
+        h.index
+            .upsert_item(&ItemInput {
+                path: path.into(),
+                parent_path: None,
+                name: "x".into(),
+                item_type: ItemType::File,
+                size: None,
+                modified: None,
+                hash: None,
+                resource_id: None,
+                last_synced_hash: None,
+                last_synced_modified: None,
+            })
+            .await
+            .unwrap();
+        h.engine.enqueue_upload(path).await.unwrap();
+    }
+    h.index
+        .relocate_tree("disk:/Docs", "disk:/New")
+        .await
+        .unwrap();
+    let mut paths = Vec::new();
+    while let Some(op) = h.index.dequeue_op().await.unwrap() {
+        assert!(h.index.get_item_by_path(&op.path).await.unwrap().is_some());
+        paths.push(op.path);
+    }
+    assert_eq!(paths, ["disk:/New/a", "disk:/docs/b", "disk:/Docs_/c"]);
+}

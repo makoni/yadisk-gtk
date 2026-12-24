@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use thiserror::Error;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::io::AsyncReadExt;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use tokio_util::sync::CancellationToken;
 use yadisk_core::{ApiErrorClass, DiskInfo, OperationStatus, ResourceType, YadiskClient};
 
@@ -65,6 +66,28 @@ pub struct SyncEngine {
     backoff: Backoff,
     active_transfers: Arc<Mutex<HashMap<String, CancellationToken>>>,
     disk_info_cache: Arc<Mutex<DiskInfoCache>>,
+    /// Held while paths change in the index, so that starting an operation or
+    /// applying a remote listing never sees a half-finished rename.
+    structure_lock: AsyncMutex<()>,
+    /// Paths of the operation being executed, if any.
+    current_op: Mutex<Option<CurrentOp>>,
+    /// Grows whenever a rename changes the index or reaches the server. A remote
+    /// listing fetched under an older value describes the old paths.
+    structure_epoch: AtomicU64,
+}
+
+struct CurrentOp {
+    is_move: bool,
+    paths: Vec<String>,
+}
+
+/// Clears `current_op` even when the worker task is aborted mid-operation.
+struct CurrentOpGuard<'a>(&'a SyncEngine);
+
+impl Drop for CurrentOpGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.current_op.lock().expect("current op mutex poisoned") = None;
+    }
 }
 
 const MAX_RETRY_ATTEMPTS: u32 = 5;
@@ -114,6 +137,9 @@ struct MovePayload {
     overwrite: bool,
     #[serde(default = "default_move_action")]
     action: String,
+    /// The index already uses the new paths; only the server has to follow.
+    #[serde(default)]
+    index_relocated: bool,
 }
 
 struct LocalFileVersion {
@@ -121,6 +147,21 @@ struct LocalFileVersion {
     modified: i64,
     size: u64,
     meta: FileMetadata,
+}
+
+fn move_payload(op: &Operation) -> Option<MovePayload> {
+    if op.kind != OperationKind::Move {
+        return None;
+    }
+    serde_json::from_str(op.payload.as_deref()?).ok()
+}
+
+fn is_not_found(err: &EngineError) -> bool {
+    matches!(
+        err,
+        EngineError::Api(yadisk_core::YadiskError::Api { status, .. })
+            if *status == reqwest::StatusCode::NOT_FOUND
+    )
 }
 
 fn default_move_action() -> String {
@@ -142,6 +183,9 @@ impl SyncEngine {
             ),
             active_transfers: Arc::new(Mutex::new(HashMap::new())),
             disk_info_cache: Arc::new(Mutex::new(None)),
+            structure_lock: AsyncMutex::new(()),
+            current_op: Mutex::new(None),
+            structure_epoch: AtomicU64::new(0),
         }
     }
 
@@ -354,6 +398,39 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn paths_overlap(left: &str, right: &str) -> bool {
+    let contains = |parent: &str, child: &str| {
+        child
+            .strip_prefix(parent.trim_end_matches('/'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    path_variants(left)
+        .iter()
+        .any(|left| contains(left, right) || contains(right, left))
+}
+
+/// Decides what a failed rename means. The index already has the new paths, so
+/// giving up is only right when the server definitely refused.
+enum MoveFailure {
+    RetryUntilDone,
+    RetryLimited,
+    Rejected,
+}
+
+fn classify_move_failure(err: &EngineError) -> MoveFailure {
+    match err {
+        EngineError::Api(yadisk_core::YadiskError::Api { status, .. }) => match status.as_u16() {
+            401 | 408 | 425 | 429 | 500..=599 if status.as_u16() != 507 => {
+                MoveFailure::RetryUntilDone
+            }
+            409 | 423 => MoveFailure::RetryLimited,
+            _ => MoveFailure::Rejected,
+        },
+        EngineError::OperationFailed => MoveFailure::RetryLimited,
+        _ => MoveFailure::RetryUntilDone,
+    }
 }
 
 fn path_variants(path: &str) -> [String; 2] {
