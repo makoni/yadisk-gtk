@@ -215,20 +215,17 @@ async fn handle_local_event(
     }
     eprintln!("[yadiskd] local event: {:?}", event);
     if let LocalEvent::Upload { path } = &event {
-        // A running transfer must not read or replace a half-copied cache file.
-        let _paused = engine.quiesce_paths(&[path]).await;
-        if let Err(err) = mirror_local_event_to_cache(sync_root, cache_root, &event).await {
-            eprintln!("[yadiskd] local cache mirror error: {err}");
-        }
-        if let Err(err) = engine.enqueue_upload(path).await {
+        if let Err(err) = Box::pin(ingest_local_edit(engine, sync_root, cache_root, path)).await {
+            // Report the file again when its next event arrives.
+            seen_uploads.remove(path);
             eprintln!("[yadiskd] local ingest error: {err}");
         }
         return;
     }
-    if let Err(err) = mirror_local_event_to_cache(sync_root, cache_root, &event).await {
+    if let Err(err) = Box::pin(mirror_local_event_to_cache(sync_root, cache_root, &event)).await {
         eprintln!("[yadiskd] local cache mirror error: {err}");
     }
-    if let Err(err) = engine.ingest_local_event(event).await {
+    if let Err(err) = Box::pin(engine.ingest_local_event(event)).await {
         eprintln!("[yadiskd] local ingest error: {err}");
     }
 }
@@ -453,134 +450,6 @@ fn should_ignore_local_event(event: &LocalEvent) -> bool {
     }
 }
 
-/// Remembers what the previous passes put on disk. Local events arrive with a
-/// delay, so a path that has just disappeared or just became stale is left alone
-/// for one pass: the user may have renamed, deleted or recreated it.
-#[derive(Default)]
-struct MaterializeHistory {
-    materialized: HashSet<PathBuf>,
-    missing: HashSet<PathBuf>,
-    stale: HashSet<PathBuf>,
-}
-
-impl MaterializeHistory {
-    fn begin_pass(&mut self) -> HashSet<PathBuf> {
-        std::mem::take(&mut self.missing)
-    }
-
-    fn just_disappeared(&mut self, path: &Path, missing_before: &HashSet<PathBuf>) -> bool {
-        if !self.materialized.contains(path) || missing_before.contains(path) {
-            return false;
-        }
-        self.missing.insert(path.to_path_buf());
-        true
-    }
-
-    /// Records the paths of a finished pass and returns those that have been
-    /// stale for two passes in a row and can be removed.
-    fn finish_pass(&mut self, current: HashSet<PathBuf>) -> HashSet<PathBuf> {
-        let newly_stale = self.materialized.difference(&current).cloned().collect();
-        let mut removable = std::mem::replace(&mut self.stale, newly_stale);
-        removable.retain(|path| !current.contains(path));
-        self.materialized = current;
-        removable
-    }
-}
-
-async fn materialize_sync_tree(
-    engine: &SyncEngine,
-    sync_root: &Path,
-    cache_root: &Path,
-    remote_root: &str,
-    history: &mut MaterializeHistory,
-) -> anyhow::Result<usize> {
-    let missing_before = history.begin_pass();
-    let items = engine.list_items_by_prefix(remote_root).await?;
-    let states: HashMap<_, _> = engine
-        .list_states_by_prefix(remote_root)
-        .await?
-        .into_iter()
-        .collect();
-    let mut touched_dirs = HashSet::new();
-    touched_dirs.insert(sync_root.to_path_buf());
-
-    for item in &items {
-        let local_path = sync_path_for(sync_root, &item.path)?;
-        if !tokio::fs::try_exists(&local_path).await?
-            && history.just_disappeared(&local_path, &missing_before)
-        {
-            continue;
-        }
-        if item.item_type == crate::sync::index::ItemType::Dir {
-            tokio::fs::create_dir_all(&local_path).await?;
-            touched_dirs.insert(local_path);
-            continue;
-        }
-
-        if let Some(parent) = local_path.parent()
-            && !touched_dirs.contains(parent)
-        {
-            tokio::fs::create_dir_all(parent).await?;
-            touched_dirs.insert(parent.to_path_buf());
-        }
-        let state = state_for_path(&states, &item.path);
-        if tokio::fs::try_exists(&local_path).await? {
-            match state {
-                Some(FileState::CloudOnly) => {
-                    let local_meta = tokio::fs::metadata(&local_path).await?;
-                    if local_meta.len() > 0 {
-                        let file = tokio::fs::OpenOptions::new()
-                            .write(true)
-                            .open(&local_path)
-                            .await?;
-                        file.set_len(0).await?;
-                    }
-                }
-                Some(FileState::Cached) => {
-                    let local_meta = tokio::fs::metadata(&local_path).await?;
-                    if local_meta.len() == 0 {
-                        let cache_path = crate::sync::paths::cache_path_for(cache_root, &item.path)?;
-                        if tokio::fs::try_exists(&cache_path).await? {
-                            let _ = tokio::fs::copy(&cache_path, &local_path).await?;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-
-        // A failed upload has its only copy in the cache; an empty placeholder
-        // would be uploaded in its place.
-        if matches!(state, Some(FileState::Cached | FileState::Error)) {
-            let cache_path = crate::sync::paths::cache_path_for(cache_root, &item.path)?;
-            if tokio::fs::try_exists(&cache_path).await? {
-                match tokio::fs::copy(&cache_path, &local_path).await {
-                    Ok(_) => continue,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
-                }
-            }
-        }
-        if matches!(state, Some(FileState::Syncing)) {
-            continue;
-        }
-
-        match tokio::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&local_path)
-            .await
-        {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    Ok(items.len())
-}
-
 async fn collect_materialized_local_paths(
     engine: &SyncEngine,
     sync_root: &Path,
@@ -687,6 +556,7 @@ async fn prune_removed_materialized_paths(
     current: &HashSet<PathBuf>,
     sync_root: &Path,
     cache_root: &Path,
+    remote_root: &str,
 ) -> anyhow::Result<()> {
     let mut stale: Vec<PathBuf> = previous
         .iter()
@@ -712,7 +582,16 @@ async fn prune_removed_materialized_paths(
         }
 
         if let Ok(relative) = path.strip_prefix(sync_root) {
-            let cache_path = cache_root.join(relative);
+            let remote_path = format!(
+                "{}/{}",
+                if remote_root.starts_with("disk:") {
+                    "disk:"
+                } else {
+                    ""
+                },
+                relative.to_string_lossy()
+            );
+            let cache_path = crate::sync::paths::cache_path_for(cache_root, &remote_path)?;
             match tokio::fs::symlink_metadata(&cache_path).await {
                 Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
                     let _ = tokio::fs::remove_file(&cache_path).await;
@@ -728,21 +607,6 @@ async fn prune_removed_materialized_paths(
     }
 
     Ok(())
-}
-
-fn state_for_path(states: &HashMap<String, FileState>, path: &str) -> Option<FileState> {
-    if let Some(state) = states.get(path) {
-        return Some(state.clone());
-    }
-    if let Some(rest) = path.strip_prefix("disk:/") {
-        let slash = format!("/{}", rest.trim_start_matches('/'));
-        return states.get(&slash).cloned();
-    }
-    if let Some(rest) = path.strip_prefix('/') {
-        let disk = format!("disk:/{}", rest);
-        return states.get(&disk).cloned();
-    }
-    None
 }
 
 fn error_contains_enosys(err: &anyhow::Error) -> bool {
@@ -843,21 +707,20 @@ async fn run_cache_eviction_once(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        candidates.push((path, local_path, size, last_accessed.unwrap_or(modified)));
+        candidates.push((path, size, last_accessed.unwrap_or(modified)));
     }
 
     if total_bytes <= max_bytes {
         return Ok(());
     }
 
-    candidates.sort_by_key(|entry| entry.3);
-    for (path, local_path, size, _) in candidates {
+    candidates.sort_by_key(|entry| entry.2);
+    for (path, size, _) in candidates {
         if total_bytes <= max_bytes {
             break;
         }
-        if tokio::fs::remove_file(&local_path).await.is_ok() {
+        if engine.evict_path(&path).await.is_ok() {
             total_bytes = total_bytes.saturating_sub(size);
-            let _ = engine.evict_path(&path).await;
         }
     }
 

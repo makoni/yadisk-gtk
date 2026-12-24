@@ -49,7 +49,21 @@ impl SyncEngine {
             }
             return Ok(());
         }
+        if self
+            .index
+            .get_state(item.id)
+            .await?
+            .is_some_and(|state| state.dirty)
+        {
+            self.enqueue_upload(path).await?;
+            return Ok(());
+        }
+        self.fetch_remote_content(&item).await
+    }
 
+    /// Replaces the cached content with the remote version.
+    async fn fetch_remote_content(&self, item: &ItemRecord) -> Result<(), EngineError> {
+        let path = item.path.as_str();
         if let Some(parent) = parent_path(path) {
             self.ensure_cache_dir_for_remote(&parent).await?;
         }
@@ -72,14 +86,25 @@ impl SyncEngine {
         match transfer_result {
             Ok(()) => {}
             Err(TransferError::Cancelled) => {
-                self.index
-                    .set_state(item.id, FileState::CloudOnly, true, None)
-                    .await?;
+                // The previous version, if there was one, is still in the cache.
+                let state = if item.last_synced_hash.is_some() && target.is_file() {
+                    FileState::Cached
+                } else {
+                    FileState::CloudOnly
+                };
+                self.index.set_state(item.id, state, true, None).await?;
                 return Ok(());
             }
             Err(err) => return Err(err.into()),
         }
 
+        let hash = match &item.hash {
+            Some(hash) => hash.to_ascii_lowercase(),
+            None => Self::file_md5_hex(&target).await?,
+        };
+        self.index
+            .set_synced_version(item.id, Some(&hash), item.modified)
+            .await?;
         self.index
             .set_state_with_meta(
                 item.id,
@@ -177,9 +202,9 @@ impl SyncEngine {
             }
             ConflictDecision::DownloadRemote => {
                 if let Some(remote) = &remote {
-                    let _ = self.apply_remote_snapshot(remote).await?;
+                    let current = self.apply_remote_snapshot(path, remote).await?;
+                    Box::pin(self.fetch_remote_content(&current)).await?;
                 }
-                self.execute_download(path).await?;
             }
             ConflictDecision::KeepBoth { renamed_local } => {
                 let renamed_source = cache_path_for(&self.cache_root, &renamed_local)?;
@@ -214,9 +239,9 @@ impl SyncEngine {
                 )
                 .await?;
                 if let Some(remote) = &remote {
-                    let _ = self.apply_remote_snapshot(remote).await?;
+                    let current = self.apply_remote_snapshot(path, remote).await?;
+                    Box::pin(self.fetch_remote_content(&current)).await?;
                 }
-                self.execute_download(path).await?;
             }
         }
         Ok(())
@@ -366,13 +391,14 @@ impl SyncEngine {
 
     async fn apply_remote_snapshot(
         &self,
+        path: &str,
         remote: &yadisk_core::Resource,
     ) -> Result<ItemRecord, EngineError> {
         Ok(self
             .index
-            .upsert_item(&ItemInput {
-                path: remote.path.clone(),
-                parent_path: parent_path(&remote.path),
+            .upsert_remote_item(&ItemInput {
+                path: path.to_string(),
+                parent_path: parent_path(path),
                 name: remote.name.clone(),
                 item_type: match remote.resource_type {
                     ResourceType::File => ItemType::File,
@@ -382,8 +408,8 @@ impl SyncEngine {
                 modified: parse_modified(remote.modified.as_deref())?,
                 hash: remote.md5.clone(),
                 resource_id: remote.resource_id.clone(),
-                last_synced_hash: remote.md5.clone(),
-                last_synced_modified: parse_modified(remote.modified.as_deref())?,
+                last_synced_hash: None,
+                last_synced_modified: None,
             })
             .await?)
     }

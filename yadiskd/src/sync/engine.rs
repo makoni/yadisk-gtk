@@ -22,7 +22,8 @@ use crate::token_provider::{TokenProvider, TokenProviderError};
 use super::backoff::Backoff;
 use super::conflict::{self, ConflictDecision, FileMetadata};
 use super::index::{
-    ConflictRecord, FileState, IndexError, IndexStore, ItemInput, ItemRecord, ItemType, StateMeta,
+    ConflictRecord, FileState, IndexError, IndexStore, ItemInput, ItemRecord, ItemType, LocalFile,
+    StateMeta, TreeEntry,
 };
 use super::local_watcher::LocalEvent;
 use super::paths::{PathError, cache_path_for};
@@ -53,6 +54,8 @@ pub enum EngineError {
     InsufficientCloudSpace { size: u64, available: u64 },
     #[error("unsupported local entry for sync: {path}")]
     UnsupportedLocalEntry { path: String },
+    #[error("{path} has changes that are not uploaded yet")]
+    UnsyncedChanges { path: String },
     #[error("token provider error: {0}")]
     TokenProvider(#[from] TokenProviderError),
 }
@@ -72,6 +75,9 @@ pub struct SyncEngine {
     /// Operations being executed.
     running_ops: Mutex<Vec<RunningOp>>,
     next_running_id: AtomicU64,
+    /// When operations on a path ended. A remote listing requested earlier may
+    /// describe the path as it was before.
+    finished_ops: Mutex<HashMap<String, Instant>>,
     /// Grows whenever a rename changes the index or reaches the server. A remote
     /// listing fetched under an older value describes the old paths.
     structure_epoch: AtomicU64,
@@ -91,11 +97,21 @@ struct RunningOpGuard<'a> {
 
 impl Drop for RunningOpGuard<'_> {
     fn drop(&mut self) {
-        self.engine
+        let mut running = self
+            .engine
             .running_ops
             .lock()
-            .expect("running ops mutex poisoned")
-            .retain(|op| op.id != self.id);
+            .expect("running ops mutex poisoned");
+        let mut finished = self
+            .engine
+            .finished_ops
+            .lock()
+            .expect("finished ops mutex poisoned");
+        for op in running.extract_if(.., |op| op.id == self.id) {
+            for path in op.paths {
+                finished.insert(path, Instant::now());
+            }
+        }
     }
 }
 
@@ -201,6 +217,7 @@ impl SyncEngine {
             structure_lock: AsyncMutex::new(()),
             running_ops: Mutex::new(Vec::new()),
             next_running_id: AtomicU64::new(0),
+            finished_ops: Mutex::new(HashMap::new()),
             structure_epoch: AtomicU64::new(0),
         }
     }
@@ -335,14 +352,15 @@ impl SyncEngine {
         Fut: Future<Output = Result<T, yadisk_core::YadiskError>>,
     {
         let client = self.client_for_api(false).await?;
-        match call(client).await {
+        // Boxed: requests are large futures, and this one is nested everywhere.
+        match Box::pin(call(client)).await {
             Ok(value) => Ok(value),
             Err(err)
                 if matches!(err.classification(), Some(ApiErrorClass::Auth))
                     && self.token_provider.is_some() =>
             {
                 let retry_client = self.client_for_api(true).await?;
-                Ok(call(retry_client).await?)
+                Ok(Box::pin(call(retry_client)).await?)
             }
             Err(err) => Err(err.into()),
         }

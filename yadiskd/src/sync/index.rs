@@ -3,7 +3,11 @@
 use std::{fs, path::PathBuf};
 
 use futures_util::TryStreamExt;
-use sqlx::{Row, SqlitePool, migrate::Migrator, sqlite::SqliteConnectOptions};
+use sqlx::{
+    Row, SqlitePool,
+    migrate::Migrator,
+    sqlite::{SqliteConnectOptions, SqliteRow},
+};
 use thiserror::Error;
 
 use super::queue::{Operation, OperationKind};
@@ -80,6 +84,26 @@ pub struct ItemRecord {
     pub resource_id: Option<String>,
     pub last_synced_hash: Option<String>,
     pub last_synced_modified: Option<i64>,
+}
+
+/// What the daemon last saw or wrote at a path in the sync folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFile {
+    pub size: i64,
+    pub modified_ns: i64,
+    pub inode: i64,
+    pub created_ns: i64,
+    /// `None` for placeholders and folders.
+    pub hash: Option<String>,
+}
+
+/// An item together with its sync state and its local counterpart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeEntry {
+    pub item: ItemRecord,
+    pub state: Option<FileState>,
+    pub dirty: bool,
+    pub local: Option<LocalFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
