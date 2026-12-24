@@ -79,7 +79,10 @@ bash packaging/host/install-app.sh
 # Run daemon with token
 YADISK_TOKEN=<your_token> cargo run -p yadiskd
 
-# Run daemon via OAuth flow
+# Build with a shared OAuth application, so that users need not register their own
+YADISK_OAUTH_CLIENT_ID=<client_id> packaging/build-packages.sh
+
+# Run daemon via OAuth flow with your own application
 # 1. Register app at https://oauth.yandex.ru/
 # 2. Set env vars:
 export YADISK_CLIENT_ID=<client_id>
@@ -293,6 +296,18 @@ flatpak-builder --user --install --force-clean ~/.cache/yadisk-flatpak packaging
 It contains the daemon and the application. The FUSE mount and the Files extension cannot be part of
 a Flatpak. Do not run it together with an installed package. The build downloads the Rust
 dependencies, so the manifest is not ready for Flathub yet.
+
+### Shared OAuth application
+
+The packages of the CI contain the client ID from the repository variable `YADISK_OAUTH_CLIENT_ID`.
+Until it is set, every user has to register an application. To set it:
+
+1. Create an application at <https://oauth.yandex.ru/client/new> with the redirect URI
+   `https://oauth.yandex.ru/verification_code` and the Yandex Disk permissions to read and write
+   everything and to read information about the Disk.
+2. Run `gh variable set YADISK_OAUTH_CLIENT_ID --body <client_id>`.
+
+Only the ID is needed. It is public, sign-in is protected by PKCE. Never add the client secret.
 
 ## Status
 

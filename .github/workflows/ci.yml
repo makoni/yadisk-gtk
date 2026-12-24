@@ -142,6 +142,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends "${packages[@]}"
       - uses: Swatinem/rust-cache@v2
       - name: Build deb, rpm and Arch Linux packages
+        # The application all users sign in to. Without it they need their own.
+        env:
+          YADISK_OAUTH_CLIENT_ID: ${{ vars.YADISK_OAUTH_CLIENT_ID }}
         run: packaging/build-packages.sh
       - name: Install them in clean containers
         run: |
