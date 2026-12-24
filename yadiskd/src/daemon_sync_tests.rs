@@ -305,19 +305,20 @@ impl Harness {
     /// Several full rounds of everything the daemon does in the background.
     async fn settle(&mut self) {
         for _ in 0..3 {
-            self.events().await;
-            self.work().await;
-            self.poll().await;
-            self.materialize().await;
+            // Boxed to keep test futures small enough for a test thread's stack.
+            Box::pin(self.events()).await;
+            Box::pin(self.work()).await;
+            Box::pin(self.poll()).await;
+            Box::pin(self.materialize()).await;
         }
     }
 
     async fn download(&mut self, path: &str) {
         self.engine.enqueue_download(path).await.unwrap();
-        self.work().await;
-        self.materialize().await;
-        self.events().await;
-        self.work().await;
+        Box::pin(self.work()).await;
+        Box::pin(self.materialize()).await;
+        Box::pin(self.events()).await;
+        Box::pin(self.work()).await;
     }
 }
 
