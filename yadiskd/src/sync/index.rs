@@ -273,3 +273,14 @@ fn default_db_path() -> Result<PathBuf, IndexError> {
 #[cfg(test)]
 #[path = "index_tests.rs"]
 mod tests;
+
+/// Several connections to one database in memory lock each other out, unlike
+/// connections to a file.
+#[cfg(test)]
+pub(crate) async fn memory_pool() -> SqlitePool {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap()
+}

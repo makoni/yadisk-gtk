@@ -3,7 +3,6 @@ use crate::storage::OAuthState;
 use crate::sync::engine::EngineError;
 use crate::sync::index::{FileState, IndexStore, ItemInput, ItemType, StateMeta};
 use crate::sync::local_watcher::LocalEvent;
-use sqlx::SqlitePool;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{body_string_contains, header, method, path};
@@ -384,7 +383,7 @@ async fn mirrors_local_upload_to_cache() {
 
 #[tokio::test]
 async fn skips_cached_upload_when_local_matches_cache() {
-    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let pool = crate::sync::index::memory_pool().await;
     let index = IndexStore::from_pool(pool);
     index.init().await.unwrap();
     let sync_dir = tempdir().unwrap();
@@ -503,7 +502,7 @@ async fn retries_once_after_unauthorized_with_refreshed_token() {
 
 #[tokio::test]
 async fn cache_eviction_skips_pinned_files() {
-    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let pool = crate::sync::index::memory_pool().await;
     let index = IndexStore::from_pool(pool);
     index.init().await.unwrap();
     let cache_dir = tempdir().unwrap();
@@ -560,7 +559,7 @@ async fn cache_eviction_skips_pinned_files() {
 
 #[tokio::test]
 async fn cache_eviction_prefers_oldest_last_accessed_file() {
-    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let pool = crate::sync::index::memory_pool().await;
     let index = IndexStore::from_pool(pool);
     index.init().await.unwrap();
     let cache_dir = tempdir().unwrap();
@@ -630,7 +629,7 @@ async fn cache_eviction_prefers_oldest_last_accessed_file() {
 
 #[tokio::test]
 async fn materialize_creates_placeholder_tree_from_index() {
-    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let pool = crate::sync::index::memory_pool().await;
     let index = IndexStore::from_pool(pool);
     index.init().await.unwrap();
     let sync_dir = tempdir().unwrap();
@@ -693,7 +692,7 @@ async fn materialize_creates_placeholder_tree_from_index() {
 
 #[tokio::test]
 async fn materialize_copies_cached_file_to_sync_tree() {
-    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let pool = crate::sync::index::memory_pool().await;
     let index = IndexStore::from_pool(pool);
     index.init().await.unwrap();
     let sync_dir = tempdir().unwrap();
@@ -743,7 +742,7 @@ async fn materialize_copies_cached_file_to_sync_tree() {
 
 #[tokio::test]
 async fn materialize_updates_existing_files_for_state_transitions() {
-    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let pool = crate::sync::index::memory_pool().await;
     let index = IndexStore::from_pool(pool);
     index.init().await.unwrap();
     let sync_dir = tempdir().unwrap();
@@ -840,7 +839,7 @@ async fn materialize_updates_existing_files_for_state_transitions() {
 
 #[tokio::test]
 async fn materialize_skips_missing_syncing_files() {
-    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let pool = crate::sync::index::memory_pool().await;
     let index = IndexStore::from_pool(pool);
     index.init().await.unwrap();
     let sync_dir = tempdir().unwrap();

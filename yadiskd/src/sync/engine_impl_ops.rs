@@ -136,7 +136,7 @@ impl SyncEngine {
 
     async fn execute_upload(&self, path: &str) -> Result<(), EngineError> {
         let source = cache_path_for(&self.cache_root, path)?;
-        let item = self
+        let mut item = self
             .index
             .get_item_by_path(path)
             .await?
@@ -171,6 +171,21 @@ impl SyncEngine {
             }
             Err(err) => return Err(err),
         };
+
+        // An interrupted upload may have arrived. It is our own older version and
+        // not somebody else's change.
+        if let Some(remote) = &remote
+            && let Some(remote_hash) = &remote.md5
+            && item.last_synced_hash.as_ref() != Some(remote_hash)
+            && let Some(sent) = self.index.uploading_hash(item.id).await?
+            && sent.eq_ignore_ascii_case(remote_hash)
+        {
+            item.last_synced_hash = Some(remote_hash.clone());
+            item.last_synced_modified = parse_modified(remote.modified.as_deref())?;
+            self.index
+                .set_synced_version(item.id, Some(remote_hash), item.last_synced_modified)
+                .await?;
+        }
 
         let base = if item.last_synced_hash.is_some() || item.last_synced_modified.is_some() {
             Some(FileMetadata {
@@ -306,6 +321,7 @@ impl SyncEngine {
                 last_synced_modified: Some(local_version.modified),
             })
             .await?;
+        self.index.set_uploading_hash(item.id, None).await?;
         self.index
             .set_state_with_meta(
                 item.id,
@@ -333,6 +349,9 @@ impl SyncEngine {
     ) -> Result<(), EngineError> {
         let link = self
             .call_with_fresh_client(|client| async move { client.get_upload_link(path, true).await })
+            .await?;
+        self.index
+            .set_uploading_hash(item.id, Some(&local_version.hash))
             .await?;
         let token = self.register_transfer_token(path);
         let transfer_result = self

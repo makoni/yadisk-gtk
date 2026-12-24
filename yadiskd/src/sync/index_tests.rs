@@ -1,7 +1,7 @@
 use super::*;
 
 async fn make_store() -> IndexStore {
-    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let pool = crate::sync::index::memory_pool().await;
     let store = IndexStore::from_pool(pool);
     store.init().await.unwrap();
     store
@@ -293,7 +293,7 @@ async fn records_and_lists_conflicts() {
 
 #[tokio::test]
 async fn init_upgrades_legacy_schema() {
-    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let pool = crate::sync::index::memory_pool().await;
     sqlx::query(
         "CREATE TABLE items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -134,6 +134,33 @@ impl IndexStore {
         Ok(())
     }
 
+    /// Remembers the version being sent. If the answer is lost, the server may
+    /// have it anyway.
+    pub async fn set_uploading_hash(
+        &self,
+        item_id: i64,
+        hash: Option<&str>,
+    ) -> Result<(), IndexError> {
+        sqlx::query("UPDATE items SET uploading_hash = ?1 WHERE id = ?2")
+            .bind(hash)
+            .bind(item_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn uploading_hash(&self, item_id: i64) -> Result<Option<String>, IndexError> {
+        Ok(
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT uploading_hash FROM items WHERE id = ?1",
+            )
+            .bind(item_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .flatten(),
+        )
+    }
+
     pub async fn set_local_file(&self, item_id: i64, file: &LocalFile) -> Result<(), IndexError> {
         sqlx::query(
             "INSERT OR REPLACE INTO local_files
@@ -163,7 +190,7 @@ impl IndexStore {
             "sync_cursor",
             "sync_meta",
         ] {
-            sqlx::query(&format!("DELETE FROM {table}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
                 .execute(&mut *tx)
                 .await?;
         }
