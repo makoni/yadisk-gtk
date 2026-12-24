@@ -20,7 +20,7 @@ use zbus::object_server::SignalEmitter;
 use crate::dbus_api::{ControlDbusService, SyncDbusService};
 use crate::storage::TokenStorage;
 use crate::sync::engine::{EngineError, SyncEngine};
-use crate::sync::index::{FileState, IndexStore};
+use crate::sync::index::{FileState, IndexStore, ItemType, LocalFile, TreeEntry};
 use crate::sync::local_watcher::{LocalEvent, start_notify_watcher};
 use crate::token_provider::TokenProvider;
 use crate::tray::{TraySyncState, start_status_tray};
@@ -430,6 +430,7 @@ impl DaemonRuntime {
                                         &history.materialized,
                                         &materialize_sync_root,
                                         &materialize_cache_root,
+                                        &materialize_remote_root,
                                     )
                                     .await
                                 {
@@ -848,6 +849,7 @@ async fn shutdown_task(name: &str, mut handle: JoinHandle<()>) {
 }
 
 include!("daemon_helpers.rs");
+include!("daemon_materialize.rs");
 
 #[cfg(test)]
 #[path = "daemon_tests.rs"]

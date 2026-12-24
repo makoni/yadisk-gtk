@@ -189,6 +189,7 @@ impl SyncDbusService {
 fn map_engine_error(err: EngineError) -> zbus::fdo::Error {
     match err {
         EngineError::MissingItem(_) => map_to_fdo(DbusServiceError::NotFound),
+        EngineError::UnsyncedChanges { .. } => map_to_fdo(DbusServiceError::Busy),
         _ => map_to_fdo(DbusServiceError::Failed),
     }
 }

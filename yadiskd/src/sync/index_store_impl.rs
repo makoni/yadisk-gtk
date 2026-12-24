@@ -60,6 +60,97 @@ impl IndexStore {
             .ok_or(IndexError::MissingItem)
     }
 
+    /// Records what a remote listing says about an item. The base version of a
+    /// known item stays, because its new content has not been fetched.
+    pub async fn upsert_remote_item(&self, item: &ItemInput) -> Result<ItemRecord, IndexError> {
+        let known = self.get_item_by_path(&item.path).await?;
+        self.upsert_item(&ItemInput {
+            last_synced_hash: known.as_ref().and_then(|known| known.last_synced_hash.clone()),
+            last_synced_modified: known.as_ref().and_then(|known| known.last_synced_modified),
+            ..item.clone()
+        })
+        .await
+    }
+
+    /// Records which version of the content is stored locally, if any.
+    pub async fn set_synced_version(
+        &self,
+        item_id: i64,
+        hash: Option<&str>,
+        modified: Option<i64>,
+    ) -> Result<(), IndexError> {
+        sqlx::query(
+            "UPDATE items SET last_synced_hash = ?1, last_synced_modified = ?2 WHERE id = ?3",
+        )
+        .bind(hash)
+        .bind(modified)
+        .bind(item_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_local_file(&self, item_id: i64, file: &LocalFile) -> Result<(), IndexError> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO local_files
+                (item_id, size, modified_ns, inode, created_ns, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(item_id)
+        .bind(file.size)
+        .bind(file.modified_ns)
+        .bind(file.inode)
+        .bind(file.created_ns)
+        .bind(&file.hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_tree(&self, prefix: &str) -> Result<Vec<TreeEntry>, IndexError> {
+        let [prefix_a, prefix_b] = prefix_variants(prefix);
+        let pattern_a = like_pattern_for_prefix(&prefix_a);
+        let pattern_b = like_pattern_for_prefix(&prefix_b);
+        let rows = sqlx::query(
+            "SELECT i.id, i.path, i.parent_path, i.name, i.item_type, i.size, i.modified, i.hash,
+                    i.resource_id, i.last_synced_hash, i.last_synced_modified,
+                    s.state, s.dirty,
+                    l.item_id AS local_id, l.size AS local_size, l.modified_ns, l.inode,
+                    l.created_ns, l.hash AS local_hash
+             FROM items i
+             LEFT JOIN states s ON s.item_id = i.id
+             LEFT JOIN local_files l ON l.item_id = i.id
+             WHERE i.path = ?1 OR i.path LIKE ?2 ESCAPE '\\'
+                OR i.path = ?3 OR i.path LIKE ?4 ESCAPE '\\'
+             ORDER BY i.path ASC",
+        )
+        .bind(prefix_a)
+        .bind(pattern_a)
+        .bind(prefix_b)
+        .bind(pattern_b)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(tree_entry_from_row).collect()
+    }
+
+    pub async fn get_tree_entry(&self, path: &str) -> Result<Option<TreeEntry>, IndexError> {
+        let row = sqlx::query(
+            "SELECT i.id, i.path, i.parent_path, i.name, i.item_type, i.size, i.modified, i.hash,
+                    i.resource_id, i.last_synced_hash, i.last_synced_modified,
+                    s.state, s.dirty,
+                    l.item_id AS local_id, l.size AS local_size, l.modified_ns, l.inode,
+                    l.created_ns, l.hash AS local_hash
+             FROM items i
+             LEFT JOIN states s ON s.item_id = i.id
+             LEFT JOIN local_files l ON l.item_id = i.id
+             WHERE i.path = ?1",
+        )
+        .bind(path)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(tree_entry_from_row).transpose()
+    }
+
     pub async fn get_item_by_path(&self, path: &str) -> Result<Option<ItemRecord>, IndexError> {
         let row = sqlx::query(
             "SELECT id, path, parent_path, name, item_type, size, modified, hash, resource_id, last_synced_hash, last_synced_modified FROM items WHERE path = ?1",
@@ -380,6 +471,20 @@ impl IndexStore {
     /// its old name until they run, so later operations depend on them.
     pub async fn delete_ops_for_path(&self, path: &str) -> Result<(), IndexError> {
         sqlx::query("DELETE FROM ops_queue WHERE path = ?1 AND kind != 'move'")
+            .bind(path)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Drops a queued operation that has not started yet.
+    pub async fn delete_queued_op(
+        &self,
+        kind: OperationKind,
+        path: &str,
+    ) -> Result<(), IndexError> {
+        sqlx::query("DELETE FROM ops_queue WHERE kind = ?1 AND path = ?2 AND in_progress = 0")
+            .bind(operation_kind_as_str(&kind))
             .bind(path)
             .execute(&self.pool)
             .await?;
@@ -734,4 +839,38 @@ impl IndexStore {
         }
         Ok(out)
     }
+}
+
+fn tree_entry_from_row(row: &SqliteRow) -> Result<TreeEntry, IndexError> {
+    let item_type: String = row.try_get("item_type")?;
+    let state: Option<String> = row.try_get("state")?;
+    let has_local = row.try_get::<Option<i64>, _>("local_id")?.is_some();
+    Ok(TreeEntry {
+        item: ItemRecord {
+            id: row.try_get("id")?,
+            path: row.try_get("path")?,
+            parent_path: row.try_get("parent_path")?,
+            name: row.try_get("name")?,
+            item_type: ItemType::parse(&item_type)?,
+            size: row.try_get("size")?,
+            modified: row.try_get("modified")?,
+            hash: row.try_get("hash")?,
+            resource_id: row.try_get("resource_id")?,
+            last_synced_hash: row.try_get("last_synced_hash")?,
+            last_synced_modified: row.try_get("last_synced_modified")?,
+        },
+        state: state.as_deref().map(FileState::parse).transpose()?,
+        dirty: row.try_get::<Option<i64>, _>("dirty")?.unwrap_or(0) != 0,
+        local: if has_local {
+            Some(LocalFile {
+                size: row.try_get("local_size")?,
+                modified_ns: row.try_get("modified_ns")?,
+                inode: row.try_get("inode")?,
+                created_ns: row.try_get("created_ns")?,
+                hash: row.try_get("local_hash")?,
+            })
+        } else {
+            None
+        },
+    })
 }

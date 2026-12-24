@@ -2,7 +2,7 @@
 //! watcher, the queue and materialization, against a small stateful fake disk.
 
 use super::*;
-use crate::sync::index::{ItemInput, ItemType};
+use crate::sync::index::ItemInput;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -270,9 +270,15 @@ impl Harness {
             .await
             .unwrap();
         let removable = self.history.finish_pass(current);
-        prune_removed_materialized_paths(&removable, &self.history.materialized, sync, cache)
-            .await
-            .unwrap();
+        prune_removed_materialized_paths(
+            &removable,
+            &self.history.materialized,
+            sync,
+            cache,
+            "disk:/",
+        )
+        .await
+        .unwrap();
     }
 
     async fn events(&mut self) {
@@ -299,19 +305,20 @@ impl Harness {
     /// Several full rounds of everything the daemon does in the background.
     async fn settle(&mut self) {
         for _ in 0..3 {
-            self.events().await;
-            self.work().await;
-            self.poll().await;
-            self.materialize().await;
+            // Boxed to keep test futures small enough for a test thread's stack.
+            Box::pin(self.events()).await;
+            Box::pin(self.work()).await;
+            Box::pin(self.poll()).await;
+            Box::pin(self.materialize()).await;
         }
     }
 
     async fn download(&mut self, path: &str) {
         self.engine.enqueue_download(path).await.unwrap();
-        self.work().await;
-        self.materialize().await;
-        self.events().await;
-        self.work().await;
+        Box::pin(self.work()).await;
+        Box::pin(self.materialize()).await;
+        Box::pin(self.events()).await;
+        Box::pin(self.work()).await;
     }
 }
 
@@ -723,4 +730,155 @@ async fn local_event_during_a_rejected_rename_does_not_block() {
         finished.is_ok(),
         "the rename and the local event block each other"
     );
+}
+
+/// Splits the local folder into the conflict copy's content and everything else.
+fn conflict_copy(h: &Harness) -> Vec<u8> {
+    let copies: Vec<_> = std::fs::read_dir(h.sync.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("(conflict "))
+        .collect();
+    assert_eq!(copies.len(), 1, "expected one conflict copy: {copies:?}");
+    std::fs::read(&copies[0]).unwrap()
+}
+
+fn assert_both_versions_kept(h: &Harness, local: &[u8], remote: &[u8]) {
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), remote);
+    assert_eq!(conflict_copy(h), local);
+    let mut contents: Vec<_> = h.remote().into_iter().map(|(_, c)| c.unwrap()).collect();
+    let mut expected = vec![local.to_vec(), remote.to_vec()];
+    contents.sort();
+    expected.sort();
+    assert_eq!(contents, expected);
+}
+
+#[tokio::test]
+async fn edits_on_both_sides_are_both_kept_even_after_a_poll() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"base"))]).await;
+    h.download("disk:/a.txt").await;
+    std::fs::write(h.local("a.txt"), b"local edit").unwrap();
+    h.events().await;
+    h.disk.0.lock().unwrap().put("disk:/a.txt", Some(b"remote"));
+    h.poll().await;
+    h.settle().await;
+    assert_both_versions_kept(&h, b"local edit", b"remote");
+    assert_eq!(h.engine.list_conflicts().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn remote_update_reaches_the_local_file() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"one"))]).await;
+    h.download("disk:/a.txt").await;
+    h.disk.0.lock().unwrap().put("disk:/a.txt", Some(b"two"));
+    h.settle().await;
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"two");
+
+    std::fs::write(h.local("a.txt"), b"three").unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"three")]);
+    assert!(h.engine.list_conflicts().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn edit_made_while_an_update_is_queued_is_not_overwritten() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"base"))]).await;
+    h.download("disk:/a.txt").await;
+    h.disk.0.lock().unwrap().put("disk:/a.txt", Some(b"remote"));
+    h.poll().await;
+    std::fs::write(h.local("a.txt"), b"local edit").unwrap();
+    h.settle().await;
+    assert_both_versions_kept(&h, b"local edit", b"remote");
+}
+
+#[tokio::test]
+async fn uploaded_file_is_not_downloaded_again() {
+    let mut h = Harness::start(&[]).await;
+    std::fs::write(h.local("a.txt"), b"text").unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"text")]);
+    let log = h.disk.0.lock().unwrap().log.clone();
+    assert!(
+        !log.iter().any(|line| line.contains("/download")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn retry_after_failed_upload_sends_the_edit() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"old"))]).await;
+    h.download("disk:/a.txt").await;
+    h.fail("/upload", Some(507));
+    std::fs::write(h.local("a.txt"), b"edited").unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"old")]);
+
+    h.fail("/upload", None);
+    h.engine.retry_path("disk:/a.txt").await.unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"edited")]);
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"edited");
+}
+
+#[tokio::test]
+async fn offline_copy_is_removed_only_without_unsynced_changes() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"old"))]).await;
+    h.download("disk:/a.txt").await;
+    std::fs::write(h.local("a.txt"), b"edited").unwrap();
+    h.events().await;
+    assert!(matches!(
+        h.engine.evict_path("disk:/a.txt").await,
+        Err(EngineError::UnsyncedChanges { .. })
+    ));
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"edited")]);
+
+    h.engine.evict_path("disk:/a.txt").await.unwrap();
+    h.settle().await;
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"");
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"edited")]);
+
+    // An edit made before the copy is actually removed.
+    h.download("disk:/a.txt").await;
+    h.engine.evict_path("disk:/a.txt").await.unwrap();
+    std::fs::write(h.local("a.txt"), b"late edit").unwrap();
+    h.materialize().await;
+    h.settle().await;
+    assert_both_versions_kept(&h, b"late edit", b"edited");
+}
+
+#[tokio::test]
+async fn text_written_into_a_placeholder_does_not_replace_the_remote_file() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"remote"))]).await;
+    std::fs::write(h.local("a.txt"), b"typed").unwrap();
+    // Materialization may notice the file before its event arrives.
+    h.materialize().await;
+    h.settle().await;
+    assert_both_versions_kept(&h, b"typed", b"remote");
+}
+
+#[tokio::test]
+async fn local_copy_of_unknown_version_is_kept_next_to_the_remote_one() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"new"))]).await;
+    h.download("disk:/a.txt").await;
+    // An index from before local versions were recorded, with a stale file.
+    std::fs::write(h.local("a.txt"), b"stale").unwrap();
+    while h.watcher.as_mut().unwrap().1.try_recv().is_ok() {}
+    sqlx::query("DELETE FROM local_files")
+        .execute(h.index.pool())
+        .await
+        .unwrap();
+    h.materialize().await;
+    h.settle().await;
+    assert_both_versions_kept(&h, b"stale", b"new");
+}
+
+#[tokio::test]
+async fn cache_of_a_remotely_deleted_file_is_removed() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
+    h.download("disk:/a.txt").await;
+    assert!(h.cache.path().join("disk:/a.txt").exists());
+    h.disk.0.lock().unwrap().entries.clear();
+    h.settle().await;
+    assert!(!h.cache.path().join("disk:/a.txt").exists());
 }

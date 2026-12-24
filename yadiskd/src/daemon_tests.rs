@@ -846,10 +846,19 @@ async fn materialize_updates_existing_files_for_state_transitions() {
     .await
     .unwrap();
 
-    let cloud_meta = tokio::fs::metadata(local_docs.join("CloudOnly.txt"))
+    // Content the daemon did not write is a local edit, not an old copy.
+    assert_eq!(
+        tokio::fs::read(local_docs.join("CloudOnly.txt"))
+            .await
+            .unwrap(),
+        b"keep-me"
+    );
+    let edited = engine
+        .tree_entry("/Docs/CloudOnly.txt")
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(cloud_meta.len(), 0);
+    assert!(edited.dirty);
     assert_eq!(
         tokio::fs::read(local_docs.join("Cached.txt"))
             .await
@@ -932,7 +941,7 @@ async fn prune_removed_materialized_paths_removes_stale_paths_only() {
     ]);
     let current = std::collections::HashSet::from([sync_dir.path().to_path_buf(), keep.clone()]);
 
-    prune_removed_materialized_paths(&previous, &current, sync_dir.path(), cache_dir.path())
+    prune_removed_materialized_paths(&previous, &current, sync_dir.path(), cache_dir.path(), "/")
         .await
         .unwrap();
 

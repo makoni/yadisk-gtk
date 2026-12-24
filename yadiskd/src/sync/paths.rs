@@ -30,8 +30,12 @@ pub fn cache_path_for(cache_root: &Path, remote_path: &str) -> Result<PathBuf, P
     Ok(out)
 }
 
+/// Names of unfinished copies made by the daemon itself.
+pub const PARTIAL_COPY_PREFIX: &str = ".yadisk-partial-";
+
 pub fn is_ignored_temporary_name(name: &str) -> bool {
-    name.starts_with(".goutputstream-")
+    name.starts_with(PARTIAL_COPY_PREFIX)
+        || name.starts_with(".goutputstream-")
         || name.starts_with(".~lock.") && name.ends_with('#')
         || name.starts_with(".#")
         || name.starts_with("~$")

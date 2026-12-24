@@ -40,6 +40,7 @@ impl SyncEngine {
         if self.index.has_pending_move().await? {
             return Ok(SyncDelta::default());
         }
+        let listing_started = Instant::now();
         let remote_items = self.collect_remote_tree(path).await?;
         let _structure = self.structure_lock.lock().await;
         if self.structure_epoch.load(Ordering::SeqCst) != epoch
@@ -66,6 +67,9 @@ impl SyncEngine {
         let mut delta = SyncDelta::default();
 
         for item in &remote_items {
+            if self.changed_since(&item.path, listing_started) {
+                continue;
+            }
             let previous_by_path = path_variants(&item.path)
                 .into_iter()
                 .find_map(|candidate| local_by_path.get(&candidate).cloned());
@@ -81,10 +85,10 @@ impl SyncEngine {
                 modified: parse_modified(item.modified.as_deref())?,
                 hash: item.md5.clone(),
                 resource_id: item.resource_id.clone(),
-                last_synced_hash: item.md5.clone(),
-                last_synced_modified: parse_modified(item.modified.as_deref())?,
+                last_synced_hash: None,
+                last_synced_modified: None,
             };
-            let record = self.index.upsert_item(&input).await?;
+            let mut record = self.index.upsert_remote_item(&input).await?;
             delta.indexed += 1;
 
             if let Some(resource_id) = &item.resource_id
@@ -99,6 +103,15 @@ impl SyncEngine {
                         && matches!(prev_state.state, FileState::Cached)
                     {
                         prev_state.state = FileState::CloudOnly;
+                    } else {
+                        self.index
+                            .set_synced_version(
+                                record.id,
+                                previous.last_synced_hash.as_deref(),
+                                previous.last_synced_modified,
+                            )
+                            .await?;
+                        record.last_synced_hash = previous.last_synced_hash.clone();
                     }
                     self.index
                         .set_state_with_meta(
@@ -121,6 +134,16 @@ impl SyncEngine {
                         .await?;
                 }
                 self.index.delete_item_by_path(&previous.path).await?;
+                self.index.delete_ops_for_path(&previous.path).await?;
+                if self
+                    .index
+                    .get_state(record.id)
+                    .await?
+                    .is_some_and(|state| state.dirty)
+                    && input.item_type == ItemType::File
+                {
+                    self.enqueue_upload(&item.path).await?;
+                }
                 delta.deleted += 1;
             } else if input.item_type == ItemType::File
                 && self.index.get_state(record.id).await?.is_none()
@@ -130,21 +153,31 @@ impl SyncEngine {
                     .await?;
             }
 
-            if input.item_type == ItemType::File
-                && let Some(previous) = previous_by_path
-            {
-                let remote_changed = previous.hash != input.hash
-                    || previous.modified != input.modified
-                    || previous.size != input.size;
+            if input.item_type == ItemType::File {
+                let remote_changed = match (&record.last_synced_hash, &input.hash) {
+                    (Some(synced), Some(remote)) => synced != remote,
+                    _ => previous_by_path.is_some_and(|previous| {
+                        if previous.hash.is_some() && input.hash.is_some() {
+                            previous.hash != input.hash
+                        } else {
+                            previous.modified != input.modified || previous.size != input.size
+                        }
+                    }),
+                };
                 if remote_changed
                     && let Some(state) = self.index.get_state(record.id).await?
                     && matches!(state.state, FileState::Cached)
+                    && !state.dirty
                 {
                     self.enqueue_download(&item.path).await?;
                     delta.enqueued_downloads += 1;
                 }
             }
         }
+        self.finished_ops
+            .lock()
+            .expect("finished ops mutex poisoned")
+            .retain(|_, finished| *finished >= listing_started);
 
         for old in &local_items {
             if path_variants(&old.path)
@@ -190,6 +223,19 @@ impl SyncEngine {
             .get_item_by_path(path)
             .await?
             .ok_or_else(|| EngineError::MissingItem(path.to_string()))?;
+        // Unsynced local content must reach the cloud first. The upload also
+        // fetches the remote version if that has changed.
+        if self
+            .index
+            .get_state(item.id)
+            .await?
+            .is_some_and(|state| state.dirty)
+        {
+            return match item.item_type {
+                ItemType::File => self.enqueue_upload(path).await,
+                ItemType::Dir => self.enqueue_mkdir(path).await,
+            };
+        }
         self.index
             .set_state(item.id, FileState::Syncing, true, None)
             .await?;
@@ -232,6 +278,9 @@ impl SyncEngine {
                 })
                 .await?
         };
+        self.index
+            .delete_queued_op(OperationKind::Download, path)
+            .await?;
         self.index
             .set_state_with_meta(
                 item.id,
@@ -329,6 +378,19 @@ impl SyncEngine {
             .iter()
             .flat_map(|op| &op.paths)
             .any(|running| paths.iter().any(|path| paths_overlap(running, path)))
+    }
+
+    fn changed_since(&self, path: &str, moment: Instant) -> bool {
+        if self.is_op_running_for(&[path]) {
+            return true;
+        }
+        let finished = self
+            .finished_ops
+            .lock()
+            .expect("finished ops mutex poisoned");
+        path_variants(path)
+            .iter()
+            .any(|path| finished.get(path).is_some_and(|at| *at >= moment))
     }
 
     fn is_move_running(&self) -> bool {
@@ -630,25 +692,25 @@ impl SyncEngine {
 
     pub async fn evict_path(&self, path: &str) -> Result<(), EngineError> {
         let _structure = self.quiesce_paths(&[path]).await;
-        self.index.delete_ops_for_path(path).await?;
-        self.cancel_transfer(path);
-        let item = self
-            .index
-            .get_item_by_path(path)
-            .await?
-            .ok_or_else(|| EngineError::MissingItem(path.to_string()))?;
-        let mut targets = vec![item];
-        if targets[0].item_type == ItemType::Dir {
-            for descendant in self.index.list_items_by_prefix(path).await? {
-                if descendant.id != targets[0].id {
-                    targets.push(descendant);
-                }
-            }
+        if self.index.get_tree_entry(path).await?.is_none() {
+            return Err(EngineError::MissingItem(path.to_string()));
         }
-        for target in targets {
+        let targets = self.index.list_tree(path).await?;
+        if let Some(unsynced) = targets.iter().find(|entry| entry.dirty) {
+            return Err(EngineError::UnsyncedChanges {
+                path: unsynced.item.path.clone(),
+            });
+        }
+        for TreeEntry { item, .. } in targets {
             self.index
-                .set_state(target.id, FileState::CloudOnly, false, None)
+                .delete_queued_op(OperationKind::Download, &item.path)
                 .await?;
+            self.index
+                .set_state(item.id, FileState::CloudOnly, false, None)
+                .await?;
+            if item.item_type == ItemType::File {
+                self.index.set_synced_version(item.id, None, None).await?;
+            }
         }
         let cache_path = cache_path_for(&self.cache_root, path)?;
         if let Ok(meta) = tokio::fs::metadata(&cache_path).await {
@@ -766,6 +828,30 @@ impl SyncEngine {
             && !self.index.has_op(OperationKind::Delete, path).await?)
     }
 
+    pub async fn list_tree(&self, prefix: &str) -> Result<Vec<TreeEntry>, EngineError> {
+        Ok(self.index.list_tree(prefix).await?)
+    }
+
+    pub async fn tree_entry(&self, path: &str) -> Result<Option<TreeEntry>, EngineError> {
+        Ok(self.index.get_tree_entry(path).await?)
+    }
+
+    pub async fn set_local_file(&self, path: &str, file: &LocalFile) -> Result<(), EngineError> {
+        if let Some(item) = self.index.get_item_by_path(path).await? {
+            self.index.set_local_file(item.id, file).await?;
+        }
+        Ok(())
+    }
+
+    /// Makes the next upload treat the local content as unrelated to the remote
+    /// version, so that neither can replace the other.
+    pub async fn forget_synced_version(&self, path: &str) -> Result<(), EngineError> {
+        if let Some(item) = self.index.get_item_by_path(path).await? {
+            self.index.set_synced_version(item.id, None, None).await?;
+        }
+        Ok(())
+    }
+
     pub async fn list_conflicts(&self) -> Result<Vec<ConflictRecord>, EngineError> {
         Ok(self.index.list_conflicts().await?)
     }
@@ -817,16 +903,17 @@ impl SyncEngine {
         };
         eprintln!("[yadiskd] op start: kind={:?} path={}", op.kind, op.path);
 
+        // Boxed to keep the future small enough for the stack of a worker thread.
         let result = match op.kind.clone() {
-            OperationKind::Download => self.execute_download(&op.path).await,
-            OperationKind::Upload => self.execute_upload(&op.path).await,
-            OperationKind::Mkdir => self.execute_mkdir(&op.path).await,
-            OperationKind::Delete => self.execute_delete(&op.path).await,
+            OperationKind::Download => Box::pin(self.execute_download(&op.path)).await,
+            OperationKind::Upload => Box::pin(self.execute_upload(&op.path)).await,
+            OperationKind::Mkdir => Box::pin(self.execute_mkdir(&op.path)).await,
+            OperationKind::Delete => Box::pin(self.execute_delete(&op.path)).await,
             OperationKind::Move => {
                 if let Some(payload) = move_payload(&op).filter(|payload| payload.index_relocated) {
-                    return self.run_relocated_move(&op, &payload).await;
+                    return Box::pin(self.run_relocated_move(&op, &payload)).await;
                 }
-                self.execute_move_like_op(&op).await
+                Box::pin(self.execute_move_like_op(&op)).await
             }
         };
 
