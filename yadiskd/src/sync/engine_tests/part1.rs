@@ -368,7 +368,7 @@
         let broken_cache = cache_path_for(dir.path(), "/Music").unwrap();
         std::fs::write(&broken_cache, b"broken-file-instead-of-dir").unwrap();
 
-        engine.enqueue_download("/Music").await.unwrap();
+        engine.keep_offline("/Music").await.unwrap();
         assert!(engine.run_once().await.unwrap());
 
         assert!(std::fs::metadata(&broken_cache).unwrap().is_dir());

@@ -17,7 +17,7 @@ use yadisk_integrations::components::is_flatpak;
 use yadisk_integrations::i18n::tr;
 use yadisk_integrations::ids::{
     DBUS_NAME_CLOUD_PROVIDERS, DBUS_NAME_SYNC, DBUS_OBJECT_PATH_CONTROL, DBUS_OBJECT_PATH_SYNC,
-    FUSE_MOUNT_NAME,
+    FUSE_MOUNT_NAME, FUSE_STAGING_DIR,
 };
 use zbus::connection::Builder as ConnectionBuilder;
 use zbus::object_server::SignalEmitter;
@@ -52,6 +52,7 @@ pub struct DaemonConfig {
     pub eviction_interval: Duration,
     pub cache_max_bytes: u64,
     pub enable_local_watcher: bool,
+    pub uses_mount: bool,
 }
 
 impl DaemonConfig {
@@ -88,6 +89,8 @@ impl DaemonConfig {
             eviction_interval,
             cache_max_bytes,
             enable_local_watcher,
+            // A mount is not possible inside Flatpak.
+            uses_mount: !is_flatpak() && !read_bool_env("YADISK_PLAIN_FOLDER", false),
         })
     }
 }
@@ -173,11 +176,14 @@ impl DaemonRuntime {
 
         let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<()>();
         let daemon_status = ControlDbusService::daemon_status_handle();
-        let folder = Arc::new(SyncFolder::new(
-            self.config.sync_root.clone(),
-            self.config.cache_root.clone(),
-            self.config.remote_root.clone(),
-        ));
+        let folder = Arc::new(
+            SyncFolder::new(
+                self.config.sync_root.clone(),
+                self.config.cache_root.clone(),
+                self.config.remote_root.clone(),
+            )
+            .with_mount(self.config.uses_mount),
+        );
         let dbus_connection = ConnectionBuilder::session()?
             .name(DBUS_NAME_SYNC)?
             .name(DBUS_NAME_CLOUD_PROVIDERS)?
@@ -591,19 +597,25 @@ impl DaemonRuntime {
         let cache_root = self.config.cache_root.clone();
         let cache_max_bytes = self.config.cache_max_bytes;
         let eviction_interval = self.config.eviction_interval;
+        let folder_eviction = Arc::clone(&folder);
         let shutdown_eviction = shutdown.child_token();
         let eviction_handle = tokio::spawn(async move {
             loop {
                 if shutdown_eviction.is_cancelled() {
                     break;
                 }
-                let _ = run_cache_eviction_once(
-                    &engine_for_eviction,
-                    &cache_root,
-                    &eviction_root,
-                    cache_max_bytes,
-                )
-                .await;
+                // In a plain folder this would empty the files of the user.
+                if is_fuse_mounted(&folder_eviction.sync_root)
+                    && let Err(err) = run_cache_eviction_once(
+                        &engine_for_eviction,
+                        &cache_root,
+                        &eviction_root,
+                        cache_max_bytes,
+                    )
+                    .await
+                {
+                    eprintln!("[yadiskd] failed to clean the cache: {err:#}");
+                }
                 if sleep_or_shutdown(&shutdown_eviction, eviction_interval).await {
                     break;
                 }
@@ -619,6 +631,7 @@ impl DaemonRuntime {
         let engine_for_signals = Arc::clone(&self.engine);
         let signal_root = self.config.remote_root.clone();
         let provider_root = self.config.sync_root.clone();
+        let folder_signal = Arc::clone(&folder);
         let mut cloud_provider = CloudProvider::new(dbus_connection.clone());
         let tray_state_tx_signal = tray_state_tx.clone();
         let sync_root_available_signal = Arc::clone(&sync_root_available);
@@ -725,6 +738,8 @@ impl DaemonRuntime {
                         ("offline", "network unavailable")
                     } else if engine_for_signals.auth_status() == AuthStatus::OtherAccount {
                         ("error", "another account")
+                    } else if engine_for_signals.has_token() && folder_signal.misses_mount() {
+                        ("error", "folder is not mounted")
                     } else if cloud_space_warn {
                         ("running", "cloud space low")
                     } else {

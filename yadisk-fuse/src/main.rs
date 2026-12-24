@@ -72,7 +72,7 @@ mod app {
 
     impl Daemon for DbusDaemon {
         fn download(&self, path: &str) -> anyhow::Result<()> {
-            self.call("Download", &path)
+            self.call("Fetch", &path)
         }
 
         fn commit_file(&self, path: &str, staged: &Path, base: Option<&str>) -> anyhow::Result<()> {
@@ -102,6 +102,10 @@ mod app {
             Some(path) => std::path::absolute(path)?,
             None => sync_root.clone(),
         };
+        if mountpoint == sync_root && !daemon.call::<_, bool>("UsesMount", &())? {
+            eprintln!("[yadisk-fuse] yadiskd keeps a plain folder, nothing to mount");
+            return Ok(());
+        }
         remove_stale_mount(&mountpoint)?;
         std::fs::create_dir_all(&mountpoint)?;
         if mountpoint == sync_root {

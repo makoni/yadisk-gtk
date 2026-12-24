@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result};
-use yadisk_integrations::components::{find_program, is_flatpak};
+use yadisk_integrations::components::{FUSE_UNIT_NAME, find_program, is_flatpak};
 use yadisk_integrations::i18n::tr;
 
 use crate::integration_control::source_root;
@@ -76,7 +76,13 @@ pub fn run_service_action(action: ServiceAction) -> Result<()> {
     ) {
         ensure_user_service()?;
     }
-    run_systemctl(&[action.as_systemctl_action(), USER_SERVICE_NAME])
+    run_systemctl(&[action.as_systemctl_action(), USER_SERVICE_NAME])?;
+    if matches!(action, ServiceAction::Start | ServiceAction::Restart) {
+        // Units written by older versions do not start the mount. Without the
+        // unit this fails, which the status shows as a missing component.
+        let _ = run_systemctl(&["start", FUSE_UNIT_NAME]);
+    }
+    Ok(())
 }
 
 pub fn recent_daemon_journal(limit: usize) -> Result<String> {

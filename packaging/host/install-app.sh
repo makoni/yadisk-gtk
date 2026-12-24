@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the daemon and the app and installs them for the current user.
+# Builds the daemon, the mount and the app and installs them for the current user.
 # Run it again to update. An existing service unit is kept.
 set -euo pipefail
 
@@ -9,6 +9,8 @@ cd "${repo_root}"
 bin_dir="${HOME}/.local/bin"
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+
+packaging/host/install-yadisk-fuse.sh
 
 echo "[install] building yadiskd and yadisk-ui"
 cargo build --release --locked -p yadiskd -p yadisk-ui

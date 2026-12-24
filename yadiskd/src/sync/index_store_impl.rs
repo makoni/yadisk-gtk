@@ -379,11 +379,13 @@ impl IndexStore {
         Ok(())
     }
 
+    /// `pinned` tells whether the user wants to have the file offline. `None`
+    /// keeps the answer.
     pub async fn set_state(
         &self,
         item_id: i64,
         state: FileState,
-        pinned: bool,
+        pinned: impl Into<Option<bool>>,
         last_error: Option<&str>,
     ) -> Result<(), IndexError> {
         self.set_state_with_meta(item_id, state, pinned, last_error, StateMeta::default())
@@ -394,16 +396,16 @@ impl IndexStore {
         &self,
         item_id: i64,
         state: FileState,
-        pinned: bool,
+        pinned: impl Into<Option<bool>>,
         last_error: Option<&str>,
         meta: StateMeta,
     ) -> Result<(), IndexError> {
         sqlx::query(
-            "\n            INSERT INTO states (\n                item_id,\n                state,\n                pinned,\n                last_error,\n                retry_at,\n                last_success_at,\n                last_error_at,\n                last_accessed,\n                dirty\n            )\n            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)\n            ON CONFLICT(item_id) DO UPDATE SET\n                state = excluded.state,\n                pinned = excluded.pinned,\n                last_error = excluded.last_error,\n                retry_at = excluded.retry_at,\n                last_success_at = excluded.last_success_at,\n                last_error_at = excluded.last_error_at,\n                last_accessed = COALESCE(excluded.last_accessed, states.last_accessed),\n                dirty = excluded.dirty;\n            ",
+            "\n            INSERT INTO states (\n                item_id,\n                state,\n                pinned,\n                last_error,\n                retry_at,\n                last_success_at,\n                last_error_at,\n                last_accessed,\n                dirty\n            )\n            VALUES (?1, ?2, COALESCE(?3, 0), ?4, ?5, ?6, ?7, ?8, ?9)\n            ON CONFLICT(item_id) DO UPDATE SET\n                state = excluded.state,\n                pinned = COALESCE(?3, states.pinned),\n                last_error = excluded.last_error,\n                retry_at = excluded.retry_at,\n                last_success_at = excluded.last_success_at,\n                last_error_at = excluded.last_error_at,\n                last_accessed = COALESCE(excluded.last_accessed, states.last_accessed),\n                dirty = excluded.dirty;\n            ",
         )
         .bind(item_id)
         .bind(state.as_str())
-        .bind(if pinned { 1 } else { 0 })
+        .bind(pinned.into())
         .bind(last_error)
         .bind(meta.retry_at)
         .bind(meta.last_success_at)
@@ -695,7 +697,7 @@ impl IndexStore {
             self.set_state_with_meta(
                 item.id,
                 FileState::Error,
-                previous.is_none_or(|state| state.pinned),
+                None,
                 last_error,
                 StateMeta {
                     retry_at: Some(retry_at),

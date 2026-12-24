@@ -553,3 +553,22 @@ fn many_files_can_be_written_and_removed_in_parallel() {
     fs::remove_dir_all(m.path("many")).unwrap();
     eventually(|| m.remote().is_empty());
 }
+
+#[test]
+fn file_removed_from_the_cache_while_open_can_be_saved() {
+    let m = Mounted::new(&[("disk:/a.txt", Some(b"0123"))]);
+    m.start_worker();
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(m.path("a.txt"))
+        .unwrap();
+    let mut start = [0; 2];
+    std::io::Read::read_exact(&mut file, &mut start).unwrap();
+    m.runtime
+        .block_on(m.engine.evict_path("disk:/a.txt"))
+        .unwrap();
+    file.write_all(b"ab").unwrap();
+    drop(file);
+    eventually(|| m.remote() == [file_entry(b"01ab")]);
+}
