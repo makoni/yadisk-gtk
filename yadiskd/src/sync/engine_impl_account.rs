@@ -80,6 +80,7 @@ impl SyncEngine {
             let _structure = self.structure_lock.lock().await;
             self.structure_epoch.fetch_add(1, Ordering::SeqCst);
             self.index.clear_for_account(ACCOUNT_KEY, &uid).await?;
+            self.flush_index().await?;
             self.set_account_check(AccountCheck::Same);
         }
         self.refresh_disk_info_cache();

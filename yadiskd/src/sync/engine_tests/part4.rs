@@ -163,7 +163,7 @@
         Mock::given(method("GET"))
             .and(path("/v1/disk/resources"))
             .and(query_param("path", "/"))
-            .and(query_param("limit", "100"))
+            .and(query_param("limit", "1000"))
             .and(query_param("offset", "0"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "_embedded": {

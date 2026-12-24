@@ -1,7 +1,7 @@
 impl SyncEngine {
     pub async fn sync_directory_once(&self, path: &str) -> Result<usize, EngineError> {
         let list = self
-            .call_with_fresh_client(|client| async move { client.list_directory_all(path, 100, None).await })
+            .call_with_fresh_client(|client| async move { client.list_directory_all(path, LISTING_PAGE_SIZE, None).await })
             .await?;
         for item in &list {
             let input = ItemInput {
@@ -49,7 +49,14 @@ impl SyncEngine {
         {
             return Ok(SyncDelta::default());
         }
-        let local_items = self.index.list_items_by_prefix(path).await?;
+        let mut with_state = HashSet::new();
+        let mut local_items = Vec::new();
+        for entry in self.index.list_tree(path).await? {
+            if entry.state.is_some() {
+                with_state.insert(entry.item.id);
+            }
+            local_items.push(entry.item);
+        }
         let local_by_path: HashMap<String, _> = local_items
             .iter()
             .map(|item| (item.path.clone(), item.clone()))
@@ -88,7 +95,16 @@ impl SyncEngine {
                 last_synced_hash: None,
                 last_synced_modified: None,
             };
-            let mut record = self.index.upsert_remote_item(&input).await?;
+            let unchanged = local_by_path
+                .get(&item.path)
+                .filter(|known| describes_same_item(known, &input));
+            let mut record = match unchanged {
+                Some(known) => known.clone(),
+                None => {
+                    delta.changed += 1;
+                    self.index.upsert_remote_item(&input).await?
+                }
+            };
             delta.indexed += 1;
 
             if let Some(resource_id) = &item.resource_id
@@ -146,6 +162,7 @@ impl SyncEngine {
                 }
                 delta.deleted += 1;
             } else if input.item_type == ItemType::File
+                && !with_state.contains(&record.id)
                 && self.index.get_state(record.id).await?.is_none()
             {
                 self.index
@@ -885,6 +902,16 @@ impl SyncEngine {
             && item.resource_id.is_some()
             && !dirty
             && !self.index.has_op(OperationKind::Delete, path).await?)
+    }
+
+    /// See [`IndexStore::flush`].
+    pub async fn flush_index(&self) -> Result<(), EngineError> {
+        Ok(self.index.flush().await?)
+    }
+
+    /// See [`IndexStore::changes`].
+    pub fn index_changes(&self) -> Option<u64> {
+        self.index.changes()
     }
 
     pub async fn sync_meta(&self, key: &str) -> Result<Option<String>, EngineError> {

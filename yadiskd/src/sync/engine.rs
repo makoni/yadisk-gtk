@@ -140,6 +140,8 @@ impl Drop for RunningOpGuard<'_> {
 /// failures are retried without a limit.
 const MAX_RETRY_ATTEMPTS: u32 = 5;
 const MAX_RETRY_DELAY_SECS: u64 = 300;
+/// The API returns 20 entries by default.
+const LISTING_PAGE_SIZE: u32 = 1000;
 const UPLOAD_LIMIT_CACHE_TTL: Duration = Duration::from_secs(300);
 type DiskInfoCache = Option<(DiskInfo, Instant)>;
 
@@ -173,7 +175,10 @@ impl PathDisplayState {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SyncDelta {
+    /// Everything found in the cloud.
     pub indexed: usize,
+    /// New items and those with other metadata than before.
+    pub changed: usize,
     pub deleted: usize,
     pub enqueued_downloads: usize,
 }
@@ -196,6 +201,17 @@ struct LocalFileVersion {
     modified: i64,
     size: u64,
     meta: FileMetadata,
+}
+
+fn describes_same_item(known: &ItemRecord, found: &ItemInput) -> bool {
+    known.path == found.path
+        && known.parent_path == found.parent_path
+        && known.name == found.name
+        && known.item_type == found.item_type
+        && known.size == found.size
+        && known.modified == found.modified
+        && known.hash == found.hash
+        && known.resource_id == found.resource_id
 }
 
 fn move_payload(op: &Operation) -> Option<MovePayload> {

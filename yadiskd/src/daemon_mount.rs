@@ -88,6 +88,7 @@ impl SyncFolder {
         // From here on a missing file must not be taken for a deleted one.
         self.reset();
         engine.set_sync_meta(MOUNT_KEY, "1").await?;
+        engine.flush_index().await?;
         *self.mount_seen.lock().expect("mount mutex poisoned") = std::time::Instant::now();
         for (item_id, found) in synced.iter().rev() {
             let local = sync_path_for(&self.sync_root, &found.path)?;
