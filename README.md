@@ -184,24 +184,24 @@ export YADISK_NAUTILUS_EXT_DIR=/path/to/nautilus/extensions-4
 Чтобы double click сразу открывал реальный контент (а не 0-byte placeholder), используйте FUSE mount:
 
 ```bash
-# 1) host deps
-sudo apt install -y fuse3 libfuse3-dev
-
-# 2) install fuse helper
+# 1) установка (ставит пакет fuse3, если его нет)
 bash packaging/host/install-yadisk-fuse.sh
 
-# 3) run mount
-~/.local/bin/yadisk-fuse --mount "$HOME/Yandex Disk"
+# 2) монтирование сейчас и при каждом входе
+systemctl --user enable --now yadisk-fuse.service
 ```
 
-В этом режиме чтение файла из Nautilus автоматически триггерит `Download(...)` через D-Bus и ждёт появления файла в кэше.
-Если при сборке видите `fuse3.pc ... not found`, установите `libfuse3-dev` (и `pkg-config`), затем повторите скрипт.
+- Чтение файла скачивает его и ждёт окончания загрузки, остальные запросы при этом не блокируются.
+- Все изменения выполняет демон, поэтому он должен быть запущен.
+- Перед монтированием демон очищает папку синхронизации: скачанные копии остаются в кэше. Если в папке есть ещё не загруженные в облако файлы, монтирование не начнётся.
+- Через 30 секунд после остановки монтирования демон снова заполняет обычную папку.
+- Владелец, права и время изменения не сохраняются, ссылки не поддерживаются.
 
 ## Локальное e2e тестирование (daemon + Nautilus + FUSE)
 
 ```bash
 # 0) зависимости для host integration
-sudo apt install -y libnautilus-extension-dev fuse3 libfuse3-dev pkg-config
+sudo apt install -y libnautilus-extension-dev fuse3 pkg-config
 
 # 1) проверка workspace
 cargo fmt --all
@@ -237,8 +237,8 @@ bash packaging/host/nautilus-extension-smoke.sh
 # 6) установка/обновление FUSE helper
 bash packaging/host/install-yadisk-fuse.sh
 
-# 7) запуск mount (держите процесс запущенным)
-~/.local/bin/yadisk-fuse --mount "$HOME/Yandex Disk"
+# 7) запуск mount
+systemctl --user start yadisk-fuse.service
 ```
 
 Проверки в Nautilus:

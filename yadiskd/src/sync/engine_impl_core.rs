@@ -570,6 +570,10 @@ impl SyncEngine {
     /// through the queue.
     async fn ingest_local_move(&self, from: &str, to: &str) -> Result<i64, EngineError> {
         let _structure = self.quiesce_paths(&[from, to]).await;
+        self.ingest_local_move_locked(from, to).await
+    }
+
+    async fn ingest_local_move_locked(&self, from: &str, to: &str) -> Result<i64, EngineError> {
         let Some(source) = self.index.get_item_by_path(from).await? else {
             return self.enqueue_upload(to).await;
         };

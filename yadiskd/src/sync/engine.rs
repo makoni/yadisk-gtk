@@ -517,6 +517,7 @@ fn is_cloud_space_low(total_space: u64, available_space: u64) -> bool {
 
 include!("engine_impl_core.rs");
 include!("engine_impl_ops.rs");
+include!("engine_impl_mount.rs");
 
 fn parse_modified(value: Option<&str>) -> Result<Option<i64>, time::error::Parse> {
     let Some(value) = value else {

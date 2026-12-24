@@ -7,9 +7,8 @@ PartOf=yadiskd.service
 
 [Service]
 Type=simple
-Environment="YADISK_SYNC_DIR=%h/Yandex Disk"
-ExecStart=/bin/sh -lc 'exec "$HOME/.local/bin/yadisk-fuse" --mount "${YADISK_SYNC_DIR:-$HOME/Yandex Disk}"'
-ExecStop=/bin/sh -lc 'fusermount3 -u "${YADISK_SYNC_DIR:-$HOME/Yandex Disk}" || true'
+# Takes the folders from yadiskd and unmounts when it is stopped.
+ExecStart=%h/.local/bin/yadisk-fuse
 Restart=on-failure
 RestartSec=5
 

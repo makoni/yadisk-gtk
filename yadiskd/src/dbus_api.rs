@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -13,9 +13,11 @@ use yadisk_core::OAuthClient;
 use yadisk_integrations::components::IntegrationStatus;
 use yadisk_integrations::ids::{
     DBUS_ERROR_BUSY, DBUS_ERROR_FAILED, DBUS_ERROR_INVALID_PATH, DBUS_ERROR_NOT_FOUND,
+    FUSE_STAGING_DIR,
 };
 use zbus::{interface, object_server::SignalEmitter};
 
+use crate::daemon::SyncFolder;
 use crate::storage::{OAuthState, TokenStorage};
 use crate::sync::engine::AuthStatus;
 use crate::sync::engine::EngineError;
@@ -83,18 +85,34 @@ pub struct SyncDbusService {
     states: RwLock<HashMap<String, PathState>>,
     pinned: RwLock<HashMap<String, bool>>,
     conflicts: RwLock<Vec<ConflictInfo>>,
-    sync_root: PathBuf,
+    folder: Arc<SyncFolder>,
 }
 
 impl SyncDbusService {
-    pub fn with_engine(engine: Arc<SyncEngine>, sync_root: PathBuf) -> Self {
+    pub fn with_engine(engine: Arc<SyncEngine>, folder: Arc<SyncFolder>) -> Self {
         Self {
-            sync_root,
+            folder,
             backend: Some(engine),
             states: RwLock::new(HashMap::new()),
             pinned: RwLock::new(HashMap::new()),
             conflicts: RwLock::new(Vec::new()),
         }
+    }
+
+    fn engine(&self) -> zbus::fdo::Result<&SyncEngine> {
+        self.backend
+            .as_deref()
+            .ok_or_else(|| map_to_fdo(DbusServiceError::Failed))
+    }
+
+    /// Checks a path that is already spelled as in the index.
+    fn index_path(path: &str) -> zbus::fdo::Result<&str> {
+        let valid = path
+            .strip_prefix("disk:/")
+            .is_some_and(|rest| rest.split('/').all(|name| !matches!(name, "" | "." | "..")));
+        valid
+            .then_some(path)
+            .ok_or_else(|| map_to_fdo(DbusServiceError::InvalidPath))
     }
 
     fn canonical_slash_path(path: &str) -> Result<String, DbusServiceError> {
@@ -178,6 +196,12 @@ impl SyncDbusService {
         snapshot_conflicts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         Ok((snapshot_states, snapshot_conflicts))
     }
+}
+
+/// The mount can only pass on an error number.
+fn log_mount_error(err: EngineError) -> zbus::fdo::Error {
+    eprintln!("[yadiskd] change from the mount failed: {err}");
+    map_engine_error(err)
 }
 
 fn map_engine_error(err: EngineError) -> zbus::fdo::Error {
@@ -488,7 +512,61 @@ impl SyncDbusService {
     }
 
     async fn get_sync_root(&self) -> String {
-        self.sync_root.to_string_lossy().into_owned()
+        self.folder.sync_root.to_string_lossy().into_owned()
+    }
+
+    /// Sync folder, cache folder and remote root, for the FUSE mount.
+    async fn get_storage(&self) -> (String, String, String) {
+        (
+            self.folder.sync_root.to_string_lossy().into_owned(),
+            self.folder.cache_root.to_string_lossy().into_owned(),
+            self.folder.remote_root.clone(),
+        )
+    }
+
+    /// Hands the sync folder over to a FUSE mount.
+    async fn prepare_mount(&self) -> zbus::fdo::Result<()> {
+        self.folder
+            .prepare_for_mount(self.engine()?)
+            .await
+            .map_err(|err| zbus::fdo::Error::Failed(format!("{err:#}")))
+    }
+
+    async fn commit_file(&self, path: &str, staged: &str, base: &str) -> zbus::fdo::Result<()> {
+        let staged = Path::new(staged);
+        let staging = self.folder.cache_root.join(FUSE_STAGING_DIR);
+        if staged.parent() != Some(staging.as_path()) || !staged.is_file() {
+            return Err(map_to_fdo(DbusServiceError::InvalidPath));
+        }
+        self.engine()?
+            .commit_file(
+                Self::index_path(path)?,
+                staged,
+                Some(base).filter(|base| !base.is_empty()),
+            )
+            .await
+            .map_err(log_mount_error)
+    }
+
+    async fn make_directory(&self, path: &str) -> zbus::fdo::Result<()> {
+        self.engine()?
+            .make_directory(Self::index_path(path)?)
+            .await
+            .map_err(log_mount_error)
+    }
+
+    async fn remove_path(&self, path: &str) -> zbus::fdo::Result<()> {
+        self.engine()?
+            .remove_path(Self::index_path(path)?)
+            .await
+            .map_err(log_mount_error)
+    }
+
+    async fn rename_path(&self, from: &str, to: &str) -> zbus::fdo::Result<()> {
+        self.engine()?
+            .rename_path(Self::index_path(from)?, Self::index_path(to)?)
+            .await
+            .map_err(log_mount_error)
     }
 
     async fn get_full_state(&self) -> zbus::fdo::Result<FullStateSnapshot> {

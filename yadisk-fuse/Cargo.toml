@@ -6,20 +6,29 @@ license = "MIT"
 
 [features]
 default = []
-fuse-mount = ["dep:fuser", "dep:tokio", "dep:dirs", "dep:libc", "dep:zbus", "dep:anyhow"]
+fuse-mount = ["dep:anyhow", "dep:fuser", "dep:libc", "dep:serde", "dep:tokio", "dep:yadiskd", "dep:yadisk-integrations", "dep:zbus"]
 
 [dependencies]
-thiserror = "2.0"
-serde_json = "1.0"
-yadiskd = { path = "../yadiskd" }
-fuser = { version = "0.17.0", optional = true }
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "time"], optional = true }
-dirs = { version = "6.0", optional = true }
-libc = { version = "0.2.186", optional = true }
-zbus = { version = "5.15.0", default-features = false, features = ["blocking-api"], optional = true }
 anyhow = { version = "1.0", optional = true }
-yadisk-integrations = { path = "../yadisk-integrations" }
+fuser = { version = "0.17.0", optional = true }
+libc = { version = "0.2.186", optional = true }
+serde = { version = "1.0", optional = true }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "signal", "time"], optional = true }
+yadiskd = { path = "../yadiskd", optional = true }
+yadisk-integrations = { path = "../yadisk-integrations", optional = true }
+zbus = { version = "5.15.0", default-features = false, features = ["blocking-api", "tokio"], optional = true }
 
 [dev-dependencies]
-tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread"] }
+md5 = "0.8.0"
+url = "2"
+serde_json = "1.0"
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite"] }
+tempfile = "3"
+wiremock = "0.6"
+yadisk-core = { path = "../yadisk-core" }
+libc = "0.2.186"
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "time"] }
+
+[[test]]
+name = "mount"
+required-features = ["fuse-mount"]

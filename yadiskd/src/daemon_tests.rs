@@ -109,12 +109,6 @@ async fn sleep_or_shutdown_returns_false_when_delay_elapses() {
 }
 
 #[test]
-fn detects_enosys_in_error_chain() {
-    let err = anyhow::Error::new(std::io::Error::from_raw_os_error(38));
-    assert!(error_contains_enosys(&err));
-}
-
-#[test]
 fn tray_state_prioritizes_error_then_activity() {
     let mut states = HashMap::new();
     assert_eq!(
