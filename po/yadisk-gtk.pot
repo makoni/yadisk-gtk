@@ -583,3 +583,18 @@ msgstr ""
 
 msgid "Files of the previous account were moved to:"
 msgstr ""
+
+msgid "Waiting for the verification code"
+msgstr ""
+
+msgid "Not signed in"
+msgstr ""
+
+msgid "Synchronizing"
+msgstr ""
+
+msgid "Up to date"
+msgstr ""
+
+msgid "Synchronization needs attention"
+msgstr ""

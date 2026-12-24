@@ -15,11 +15,13 @@ use yadisk_core::YadiskClient;
 use yadisk_core::{ApiErrorClass, DiskInfo, OAuthClient};
 use yadisk_integrations::i18n::tr;
 use yadisk_integrations::ids::{
-    DBUS_NAME_SYNC, DBUS_OBJECT_PATH_CONTROL, DBUS_OBJECT_PATH_SYNC, FUSE_MOUNT_NAME,
+    DBUS_NAME_CLOUD_PROVIDERS, DBUS_NAME_SYNC, DBUS_OBJECT_PATH_CONTROL, DBUS_OBJECT_PATH_SYNC,
+    FUSE_MOUNT_NAME,
 };
 use zbus::connection::Builder as ConnectionBuilder;
 use zbus::object_server::SignalEmitter;
 
+use crate::cloud_provider::CloudProvider;
 use crate::dbus_api::{ControlDbusService, SyncDbusService};
 use crate::storage::{OAuthState, StorageError, TokenStorage, TokenStore};
 use crate::sync::engine::{AuthStatus, EngineError, SyncEngine};
@@ -176,6 +178,7 @@ impl DaemonRuntime {
         ));
         let dbus_connection = ConnectionBuilder::session()?
             .name(DBUS_NAME_SYNC)?
+            .name(DBUS_NAME_CLOUD_PROVIDERS)?
             .serve_at(
                 DBUS_OBJECT_PATH_SYNC,
                 SyncDbusService::with_engine(Arc::clone(&self.engine), Arc::clone(&folder)),
@@ -613,6 +616,8 @@ impl DaemonRuntime {
             .into_owned();
         let engine_for_signals = Arc::clone(&self.engine);
         let signal_root = self.config.remote_root.clone();
+        let provider_root = self.config.sync_root.clone();
+        let mut cloud_provider = CloudProvider::new(dbus_connection.clone());
         let tray_state_tx_signal = tray_state_tx.clone();
         let sync_root_available_signal = Arc::clone(&sync_root_available);
         let cloud_sync_error_signal = Arc::clone(&cloud_sync_error);
@@ -700,6 +705,17 @@ impl DaemonRuntime {
                     if known_tray_state != Some(tray_state) || language_changed {
                         let _ = tray_state_tx_signal.send(tray_state);
                         known_tray_state = Some(tray_state);
+                    }
+                    if let Err(err) = cloud_provider
+                        .update(
+                            &provider_root,
+                            &tray_language,
+                            engine_for_signals.auth_status(),
+                            tray_state,
+                        )
+                        .await
+                    {
+                        eprintln!("[yadiskd] failed to update the entry in Files: {err}");
                     }
                     let daemon_state = if !sync_root_ready {
                         ("error", "sync root unavailable")

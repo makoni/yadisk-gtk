@@ -230,6 +230,7 @@ fn localize_auth_message(message: &str) -> String {
         "saved token found" => tr("Saved token found"),
         "token is missing" => tr("Token is missing"),
         "token saved" => tr("Token saved"),
+        "waiting for verification code" => tr("Waiting for the verification code"),
         "token rejected" => tr("Yandex rejected the saved token. Sign in again."),
         "token storage unavailable" => tr("Could not read the saved token. Unlock the keyring."),
         "another account" => {

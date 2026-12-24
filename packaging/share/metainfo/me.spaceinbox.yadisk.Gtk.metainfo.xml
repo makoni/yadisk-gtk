@@ -4,7 +4,9 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <name>Yandex Disk</name>
+  <name xml:lang="ru">Яндекс Диск</name>
   <summary>Native GNOME client for Yandex Disk</summary>
+  <summary xml:lang="ru">Клиент Яндекс Диска для GNOME</summary>
   <developer id="me.spaceinbox">
     <name>yadisk-gtk contributors</name>
   </developer>
@@ -18,15 +20,32 @@
   <url type="vcs-browser">https://github.com/makoni/yadisk-gtk</url>
   <description>
     <p>
-      Yandex Disk is a native GNOME client for browsing and synchronizing files with Yandex Disk.
-      It includes a GTK/libadwaita control application, a background sync daemon, and optional host
-      integration components such as a Nautilus extension and a FUSE helper.
+      Keeps a folder on this computer and Yandex Disk the same in both directions. Files stay in the
+      cloud until they are needed, and their state is shown in Files.
+    </p>
+    <p xml:lang="ru">
+      Синхронизирует папку на компьютере с Яндекс Диском в обе стороны. Файлы остаются в облаке, пока
+      не понадобятся, а их состояние видно в «Файлах».
     </p>
     <p>
-      The GTK application handles account setup, daemon control, diagnostics, and integration status.
-      Full desktop integration may require companion host packages outside sandboxed distributions.
+      This is an unofficial client. It is not made or supported by Yandex.
+    </p>
+    <p xml:lang="ru">
+      Это неофициальный клиент. Яндекс его не выпускает и не поддерживает.
     </p>
   </description>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Account and authorization</caption>
+      <caption xml:lang="ru">Аккаунт и авторизация</caption>
+      <image>https://raw.githubusercontent.com/makoni/yadisk-gtk/main/docs/screenshots/welcome.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Synchronization status</caption>
+      <caption xml:lang="ru">Состояние синхронизации</caption>
+      <image>https://raw.githubusercontent.com/makoni/yadisk-gtk/main/docs/screenshots/sync.png</image>
+    </screenshot>
+  </screenshots>
   <categories>
     <category>Network</category>
     <category>FileTransfer</category>

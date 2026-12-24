@@ -96,7 +96,7 @@ jobs:
       - name: Check workflows
         run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.7 -color
       - name: Check shell scripts
-        run: shellcheck packaging/host/*.sh
+        run: shellcheck packaging/*.sh packaging/host/*.sh
       - name: Check desktop file and metainfo
         run: |
           desktop-file-validate packaging/share/applications/*.desktop
@@ -127,3 +127,31 @@ jobs:
             install -m 755 /bin/true ~/.local/bin/"$name"
           done
           systemd-analyze --user verify packaging/systemd/*.service
+
+  packages:
+    name: Build and install packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          read -ra packages <<<"$BUILD_PACKAGES"
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build deb, rpm and Arch Linux packages
+        run: packaging/build-packages.sh
+      - name: Install them in clean containers
+        run: |
+          for image in ubuntu:24.04 fedora:latest archlinux:latest; do
+            echo "::group::${image}"
+            docker run --rm -v "$PWD:/src:ro" "$image" sh /src/packaging/test-package.sh
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: target/packages/
+          if-no-files-found: error

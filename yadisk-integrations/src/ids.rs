@@ -7,6 +7,9 @@ pub const DBUS_OBJECT_PATH_SYNC: &str = "/me/spaceinbox/yadisk/Sync1";
 pub const DBUS_NAME_CONTROL: &str = DBUS_NAME_SYNC;
 pub const DBUS_INTERFACE_CONTROL: &str = "me.spaceinbox.yadisk.Control1";
 pub const DBUS_OBJECT_PATH_CONTROL: &str = "/me/spaceinbox/yadisk/Control1";
+/// A name of its own: Files must not start the daemon through D-Bus activation.
+pub const DBUS_NAME_CLOUD_PROVIDERS: &str = "me.spaceinbox.yadisk.CloudProviders";
+pub const DBUS_OBJECT_PATH_CLOUD_PROVIDERS: &str = "/me/spaceinbox/yadisk/CloudProviders";
 
 pub const DBUS_ERROR_NOT_FOUND: &str = "me.spaceinbox.yadisk.Sync1.Error.NotFound";
 pub const DBUS_ERROR_BUSY: &str = "me.spaceinbox.yadisk.Sync1.Error.Busy";
