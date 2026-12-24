@@ -315,9 +315,9 @@
             .and(query_param("path", "/Docs/NewFolder"))
             .and(header("authorization", "OAuth test-token"))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "path": "/Docs/NewFolder",
-                "name": "NewFolder",
-                "type": "dir"
+                "href": "https://cloud-api.yandex.net/v1/disk/resources?path=disk%3A%2FDocs%2FNewFolder",
+                "method": "GET",
+                "templated": false
             })))
             .mount(&server)
             .await;

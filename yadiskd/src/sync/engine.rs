@@ -69,28 +69,40 @@ pub struct SyncEngine {
     /// Held while paths change in the index, so that starting an operation or
     /// applying a remote listing never sees a half-finished rename.
     structure_lock: AsyncMutex<()>,
-    /// Paths of the operation being executed, if any.
-    current_op: Mutex<Option<CurrentOp>>,
+    /// Operations being executed.
+    running_ops: Mutex<Vec<RunningOp>>,
+    next_running_id: AtomicU64,
     /// Grows whenever a rename changes the index or reaches the server. A remote
     /// listing fetched under an older value describes the old paths.
     structure_epoch: AtomicU64,
 }
 
-struct CurrentOp {
+struct RunningOp {
+    id: u64,
     is_move: bool,
     paths: Vec<String>,
 }
 
-/// Clears `current_op` even when the worker task is aborted mid-operation.
-struct CurrentOpGuard<'a>(&'a SyncEngine);
+/// Removes a running operation even when its worker task is aborted.
+struct RunningOpGuard<'a> {
+    engine: &'a SyncEngine,
+    id: u64,
+}
 
-impl Drop for CurrentOpGuard<'_> {
+impl Drop for RunningOpGuard<'_> {
     fn drop(&mut self) {
-        *self.0.current_op.lock().expect("current op mutex poisoned") = None;
+        self.engine
+            .running_ops
+            .lock()
+            .expect("running ops mutex poisoned")
+            .retain(|op| op.id != self.id);
     }
 }
 
+/// Attempts for failures that time alone is unlikely to fix. Network and server
+/// failures are retried without a limit.
 const MAX_RETRY_ATTEMPTS: u32 = 5;
+const MAX_RETRY_DELAY_SECS: u64 = 300;
 const UPLOAD_LIMIT_CACHE_TTL: Duration = Duration::from_secs(300);
 type DiskInfoCache = Option<(DiskInfo, Instant)>;
 
@@ -156,12 +168,15 @@ fn move_payload(op: &Operation) -> Option<MovePayload> {
     serde_json::from_str(op.payload.as_deref()?).ok()
 }
 
-fn is_not_found(err: &EngineError) -> bool {
+fn has_api_status(err: &EngineError, expected: reqwest::StatusCode) -> bool {
     matches!(
         err,
-        EngineError::Api(yadisk_core::YadiskError::Api { status, .. })
-            if *status == reqwest::StatusCode::NOT_FOUND
+        EngineError::Api(yadisk_core::YadiskError::Api { status, .. }) if *status == expected
     )
+}
+
+fn is_not_found(err: &EngineError) -> bool {
+    has_api_status(err, reqwest::StatusCode::NOT_FOUND)
 }
 
 fn default_move_action() -> String {
@@ -184,7 +199,8 @@ impl SyncEngine {
             active_transfers: Arc::new(Mutex::new(HashMap::new())),
             disk_info_cache: Arc::new(Mutex::new(None)),
             structure_lock: AsyncMutex::new(()),
-            current_op: Mutex::new(None),
+            running_ops: Mutex::new(Vec::new()),
+            next_running_id: AtomicU64::new(0),
             structure_epoch: AtomicU64::new(0),
         }
     }
@@ -411,26 +427,69 @@ fn paths_overlap(left: &str, right: &str) -> bool {
         .any(|left| contains(left, right) || contains(right, left))
 }
 
-/// Decides what a failed rename means. The index already has the new paths, so
-/// giving up is only right when the server definitely refused.
-enum MoveFailure {
+/// Decides what to do after a failure. Giving up is only right when the server
+/// definitely refused, or when the same failure keeps repeating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
     RetryUntilDone,
     RetryLimited,
     Rejected,
 }
 
-fn classify_move_failure(err: &EngineError) -> MoveFailure {
+fn classify_failure(err: &EngineError) -> FailureKind {
     match err {
         EngineError::Api(yadisk_core::YadiskError::Api { status, .. }) => match status.as_u16() {
-            401 | 408 | 425 | 429 | 500..=599 if status.as_u16() != 507 => {
-                MoveFailure::RetryUntilDone
-            }
-            409 | 423 => MoveFailure::RetryLimited,
-            _ => MoveFailure::Rejected,
+            507 => FailureKind::Rejected,
+            401 | 408 | 425 | 429 | 500..=599 => FailureKind::RetryUntilDone,
+            409 | 423 => FailureKind::RetryLimited,
+            _ => FailureKind::Rejected,
         },
-        EngineError::OperationFailed => MoveFailure::RetryLimited,
-        _ => MoveFailure::RetryUntilDone,
+        EngineError::Api(yadisk_core::YadiskError::Request(err)) => classify_request_failure(err),
+        EngineError::Transfer(TransferError::Request(err)) => {
+            match err.status().map(|status| status.as_u16()) {
+                Some(413 | 507) => FailureKind::Rejected,
+                Some(408 | 425 | 429 | 500..=599) => FailureKind::RetryUntilDone,
+                // The one-time link may have expired.
+                Some(_) => FailureKind::RetryLimited,
+                None => classify_request_failure(err),
+            }
+        }
+        // Signing in again makes these work.
+        EngineError::TokenProvider(_) => FailureKind::RetryUntilDone,
+        EngineError::Transfer(TransferError::Stalled) | EngineError::Index(_) => {
+            FailureKind::RetryUntilDone
+        }
+        EngineError::Transfer(TransferError::Url(_)) => FailureKind::Rejected,
+        EngineError::Transfer(_) | EngineError::Io(_) | EngineError::OperationFailed => {
+            FailureKind::RetryLimited
+        }
+        _ => FailureKind::Rejected,
     }
+}
+
+fn classify_request_failure(err: &reqwest::Error) -> FailureKind {
+    if err.is_builder() {
+        FailureKind::Rejected
+    } else if err.is_decode() {
+        FailureKind::RetryLimited
+    } else {
+        FailureKind::RetryUntilDone
+    }
+}
+
+/// When to try again after `attempt` earlier attempts, or `None` to give up.
+fn next_retry_at(err: &EngineError, attempt: u32) -> Option<i64> {
+    match classify_failure(err) {
+        FailureKind::RetryUntilDone => {}
+        FailureKind::RetryLimited if attempt.saturating_add(1) < MAX_RETRY_ATTEMPTS => {}
+        _ => return None,
+    }
+    let requested = match err {
+        EngineError::Api(api) => api.retry_after_secs(),
+        _ => None,
+    };
+    let delay = requested.unwrap_or_else(|| (1u64 << attempt.min(16)).min(MAX_RETRY_DELAY_SECS));
+    Some(now_unix().saturating_add(delay.max(1) as i64))
 }
 
 fn path_variants(path: &str) -> [String; 2] {
@@ -447,30 +506,6 @@ fn path_variants(path: &str) -> [String; 2] {
         return [path.to_string(), disk];
     }
     [path.to_string(), path.to_string()]
-}
-
-fn is_transient_error(err: &EngineError) -> bool {
-    match err {
-        EngineError::Api(yadisk_core::YadiskError::Api { status, .. })
-            if matches!(
-                *status,
-                reqwest::StatusCode::PAYLOAD_TOO_LARGE | reqwest::StatusCode::INSUFFICIENT_STORAGE
-            ) =>
-        {
-            false
-        }
-        EngineError::Api(api) => matches!(
-            api.classification(),
-            Some(ApiErrorClass::RateLimit | ApiErrorClass::Transient)
-        ),
-        EngineError::UnsupportedLocalEntry { .. } => false,
-        EngineError::Io(_)
-        | EngineError::Transfer(TransferError::Request(_))
-        | EngineError::Transfer(TransferError::Io(_))
-        | EngineError::Transfer(TransferError::ConcurrencyClosed)
-        | EngineError::OperationFailed => true,
-        _ => false,
-    }
 }
 
 #[cfg(test)]

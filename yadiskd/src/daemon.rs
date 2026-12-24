@@ -30,6 +30,7 @@ pub(crate) const DEFAULT_SYNC_DIR_NAME: &str = "Yandex Disk";
 const DEFAULT_REMOTE_ROOT: &str = "disk:/";
 const DEFAULT_CLOUD_POLL_SECS: u64 = 15;
 const DEFAULT_WORKER_LOOP_MS: u64 = 500;
+const DEFAULT_WORKER_COUNT: u64 = 4;
 const DEFAULT_EVICTION_SECS: u64 = 60;
 const DEFAULT_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SHUTDOWN_TASK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -41,6 +42,7 @@ pub struct DaemonConfig {
     pub remote_root: String,
     pub cloud_poll_interval: Duration,
     pub worker_interval: Duration,
+    pub worker_count: usize,
     pub eviction_interval: Duration,
     pub cache_max_bytes: u64,
     pub enable_local_watcher: bool,
@@ -64,6 +66,7 @@ impl DaemonConfig {
             "YADISK_WORKER_LOOP_MS",
             DEFAULT_WORKER_LOOP_MS,
         ));
+        let worker_count = read_u64_env("YADISK_WORKERS", DEFAULT_WORKER_COUNT).min(16) as usize;
         let eviction_interval =
             Duration::from_secs(read_u64_env("YADISK_EVICTION_SECS", DEFAULT_EVICTION_SECS));
         let cache_max_bytes = read_u64_env("YADISK_CACHE_MAX_BYTES", DEFAULT_CACHE_MAX_BYTES);
@@ -75,6 +78,7 @@ impl DaemonConfig {
             remote_root,
             cloud_poll_interval,
             worker_interval,
+            worker_count,
             eviction_interval,
             cache_max_bytes,
             enable_local_watcher,
@@ -126,6 +130,10 @@ impl DaemonRuntime {
             SyncEngine::new(client, index, config.cache_root.clone())
                 .with_token_provider(token_provider),
         );
+        engine
+            .recover_after_restart()
+            .await
+            .context("failed to restore the operation queue")?;
 
         Ok(Self {
             config,
@@ -312,6 +320,9 @@ impl DaemonRuntime {
                     Ok(delta) => {
                         if !network_available_cloud.swap(true, Ordering::SeqCst) {
                             eprintln!("[yadiskd] network restored");
+                            if let Err(err) = engine_for_cloud.retry_delayed_now().await {
+                                eprintln!("[yadiskd] failed to resume delayed work: {err}");
+                            }
                         }
                         cloud_sync_error_cloud.store(false, Ordering::SeqCst);
                         if let Some(space_status) = engine_for_cloud.cloud_space_status().await {
@@ -345,45 +356,17 @@ impl DaemonRuntime {
             }
         });
 
-        let engine_for_worker = Arc::clone(&self.engine);
-        let worker_interval = self.config.worker_interval;
-        let sync_root_available_worker = Arc::clone(&sync_root_available);
-        let network_available_worker = Arc::clone(&network_available);
-        let auth_ready_worker = Arc::clone(&self.auth_ready);
-        let shutdown_worker = shutdown.child_token();
-        let worker_handle = tokio::spawn(async move {
-            loop {
-                if shutdown_worker.is_cancelled() {
-                    break;
-                }
-                if !auth_ready_worker.load(Ordering::SeqCst)
-                    || !sync_root_available_worker.load(Ordering::SeqCst)
-                {
-                    if sleep_or_shutdown(&shutdown_worker, worker_interval).await {
-                        break;
-                    }
-                    continue;
-                }
-                if !network_available_worker.load(Ordering::SeqCst) {
-                    if sleep_or_shutdown(&shutdown_worker, Duration::from_secs(2)).await {
-                        break;
-                    }
-                    continue;
-                }
-                match engine_for_worker.run_once().await {
-                    Ok(true) => {
-                        eprintln!("[yadiskd] worker: processed queued operation");
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        eprintln!("[yadiskd] worker error: {err}");
-                    }
-                }
-                if sleep_or_shutdown(&shutdown_worker, worker_interval).await {
-                    break;
-                }
-            }
-        });
+        let mut worker_handles = Vec::new();
+        for _ in 0..self.config.worker_count {
+            worker_handles.push(tokio::spawn(run_worker(
+                Arc::clone(&self.engine),
+                self.config.worker_interval,
+                Arc::clone(&sync_root_available),
+                Arc::clone(&network_available),
+                Arc::clone(&self.auth_ready),
+                shutdown.child_token(),
+            )));
+        }
 
         let engine_for_materialize = Arc::clone(&self.engine);
         let materialize_sync_root = self.config.sync_root.clone();
@@ -521,6 +504,9 @@ impl DaemonRuntime {
                         local_events_enabled_storage.store(false, Ordering::SeqCst);
                         materialize_refresh_requested_storage.store(true, Ordering::SeqCst);
                         sync_root_generation_storage.fetch_add(1, Ordering::SeqCst);
+                        if let Err(err) = engine_for_storage.requeue_orphaned_work().await {
+                            eprintln!("[yadiskd] failed to resume interrupted work: {err}");
+                        }
                     } else {
                         eprintln!(
                             "[yadiskd] sync root unavailable, pausing local operations: {}",
@@ -760,9 +746,16 @@ impl DaemonRuntime {
             None
         };
 
+        // systemd stops services with SIGTERM.
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .context("failed to install the SIGTERM handler")?;
         tokio::select! {
             res = tokio::signal::ctrl_c() => {
                 res.context("failed waiting for shutdown signal")?;
+            }
+            _ = terminate.recv() => {
+                eprintln!("[yadiskd] stopping on SIGTERM");
             }
             _ = quit_rx.recv() => {
                 eprintln!("[yadiskd] quit requested from status tray");
@@ -775,7 +768,9 @@ impl DaemonRuntime {
         drop(tray_state_tx);
 
         shutdown_task("cloud", cloud_handle).await;
-        shutdown_task("worker", worker_handle).await;
+        for handle in worker_handles {
+            shutdown_task("worker", handle).await;
+        }
         shutdown_task("materialize", materialize_handle).await;
         shutdown_task("storage", storage_handle).await;
         shutdown_task("eviction", eviction_handle).await;
@@ -798,6 +793,38 @@ pub(crate) async fn sleep_or_shutdown(shutdown: &CancellationToken, duration: Du
     tokio::select! {
         _ = shutdown.cancelled() => true,
         _ = tokio::time::sleep(duration) => false,
+    }
+}
+
+/// Executes queued operations one after another. Several workers run at once;
+/// the engine keeps operations on related paths apart.
+async fn run_worker(
+    engine: Arc<SyncEngine>,
+    idle_interval: Duration,
+    sync_root_available: Arc<AtomicBool>,
+    network_available: Arc<AtomicBool>,
+    auth_ready: Arc<AtomicBool>,
+    shutdown: CancellationToken,
+) {
+    while !shutdown.is_cancelled() {
+        let pause =
+            if !auth_ready.load(Ordering::SeqCst) || !sync_root_available.load(Ordering::SeqCst) {
+                idle_interval
+            } else if !network_available.load(Ordering::SeqCst) {
+                Duration::from_secs(2)
+            } else {
+                match engine.run_once().await {
+                    Ok(true) => continue,
+                    Ok(false) => idle_interval,
+                    Err(err) => {
+                        eprintln!("[yadiskd] worker error: {err}");
+                        idle_interval
+                    }
+                }
+            };
+        if sleep_or_shutdown(&shutdown, pause).await {
+            break;
+        }
     }
 }
 

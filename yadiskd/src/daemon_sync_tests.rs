@@ -21,9 +21,10 @@ struct RemoteState {
     entries: BTreeMap<String, RemoteEntry>,
     trash: Vec<String>,
     next_id: u32,
-    /// Status returned for any request whose path contains the key.
+    /// Status returned for any request whose "METHOD route" contains the key.
     failures: HashMap<&'static str, u16>,
     log: Vec<String>,
+    delay: Duration,
 }
 
 impl RemoteState {
@@ -41,6 +42,11 @@ impl RemoteState {
             .filter(|p| *p == path || p.starts_with(&format!("{path}/")))
             .cloned()
             .collect()
+    }
+
+    fn has_parent(&self, path: &str) -> bool {
+        let parent = path.rsplit_once('/').unwrap().0;
+        parent == "disk:" || self.entries.contains_key(parent)
     }
 
     fn describe(&self, path: &str) -> serde_json::Value {
@@ -62,6 +68,13 @@ struct FakeDisk(Arc<Mutex<RemoteState>>);
 
 impl Respond for FakeDisk {
     fn respond(&self, request: &Request) -> ResponseTemplate {
+        let delay = self.0.lock().unwrap().delay;
+        self.answer(request).set_delay(delay)
+    }
+}
+
+impl FakeDisk {
+    fn answer(&self, request: &Request) -> ResponseTemplate {
         let mut disk = self.0.lock().unwrap();
         let query: HashMap<String, String> = request.url.query_pairs().into_owned().collect();
         let path = query.get("path").cloned().unwrap_or_default();
@@ -70,7 +83,7 @@ impl Respond for FakeDisk {
         if let Some(status) = disk
             .failures
             .iter()
-            .find(|(key, _)| route.contains(*key))
+            .find(|(key, _)| format!("{} {route}", request.method).contains(*key))
             .map(|(_, status)| *status)
         {
             return ResponseTemplate::new(status);
@@ -104,9 +117,17 @@ impl Respond for FakeDisk {
                 }
                 ResponseTemplate::new(204)
             }
+            ("PUT", "/v1/disk/resources")
+                if disk.entries.contains_key(&path) || !disk.has_parent(&path) =>
+            {
+                ResponseTemplate::new(409)
+            }
             ("PUT", "/v1/disk/resources") => {
                 disk.put(&path, None);
                 ResponseTemplate::new(201).set_body_json(link(origin))
+            }
+            ("GET", "/v1/disk/resources/upload") if !disk.has_parent(&path) => {
+                ResponseTemplate::new(409)
             }
             ("GET", "/v1/disk/resources/upload" | "/v1/disk/resources/download") => {
                 let mut href = url::Url::parse(&format!("{origin}/content")).unwrap();
@@ -581,4 +602,152 @@ async fn relocate_tree_moves_queued_work_and_leaves_similar_paths() {
         paths.push(op.path);
     }
     assert_eq!(paths, ["disk:/New/a", "disk:/docs/b", "disk:/Docs_/c"]);
+}
+
+#[tokio::test]
+async fn work_queued_offline_is_done_when_the_network_returns() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/old.txt", Some(b"old"))]).await;
+    // Nothing listens on this port.
+    let offline = SyncEngine::new(
+        YadiskClient::with_base_url("http://127.0.0.1:9", "token").unwrap(),
+        h.index.clone(),
+        h.cache.path().to_path_buf(),
+    );
+    std::fs::write(h.local("new.txt"), b"new").unwrap();
+    std::fs::create_dir(h.local("Docs")).unwrap();
+    std::fs::remove_file(h.local("old.txt")).unwrap();
+    h.events().await;
+    for _ in 0..7 {
+        while offline.run_once().await.unwrap() {}
+        sqlx::query("UPDATE ops_queue SET retry_at = NULL")
+            .execute(h.index.pool())
+            .await
+            .unwrap();
+    }
+    h.settle().await;
+    assert_eq!(
+        h.remote(),
+        [dir("disk:/Docs"), file("disk:/new.txt", b"new")]
+    );
+    assert_eq!(h.remote_trash(), ["disk:/old.txt"]);
+}
+
+#[tokio::test]
+async fn failed_delete_is_retried_and_does_not_remove_a_recreated_file() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"old"))]).await;
+    h.fail("DELETE", Some(503));
+    std::fs::remove_file(h.local("a.txt")).unwrap();
+    h.settle().await;
+    assert!(!h.local("a.txt").exists(), "a file being deleted came back");
+
+    std::fs::write(h.local("a.txt"), b"new").unwrap();
+    h.settle().await;
+    h.fail("DELETE", None);
+    h.engine.retry_delayed_now().await.unwrap();
+    h.settle().await;
+    assert_eq!(h.remote_trash(), ["disk:/a.txt"]);
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"new")]);
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn created_folder_is_synced_and_remote_folders_are_not_created_again() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[]).await;
+    h.disk.0.lock().unwrap().put("disk:/Remote", None);
+    std::fs::create_dir(h.local("Local")).unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), [dir("disk:/Local"), dir("disk:/Remote")]);
+    assert!(h.local("Remote").is_dir());
+    for path in ["disk:/Local", "disk:/Remote"] {
+        let state = h.engine.state_for_path(path).await.unwrap().unwrap();
+        assert_ne!(state, crate::sync::engine::PathDisplayState::Error);
+    }
+    let log = h.disk.0.lock().unwrap().log.clone();
+    assert!(!log.contains(&"PUT /v1/disk/resources disk:/Remote".to_string()));
+
+    // Creating a folder that exists on the server is not an error either.
+    h.engine.enqueue_mkdir("disk:/Remote").await.unwrap();
+    assert!(h.engine.run_once().await.unwrap());
+    assert!(!h.engine.has_active_or_queued_work().await.unwrap());
+}
+
+#[tokio::test]
+async fn interrupted_operation_runs_again_after_restart() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[]).await;
+    std::fs::write(h.local("a.txt"), b"text").unwrap();
+    h.events().await;
+    // The process dies while the operation is running.
+    assert!(h.index.dequeue_op().await.unwrap().is_some());
+    h.work().await;
+    assert!(h.remote().is_empty());
+
+    h.engine.recover_after_restart().await.unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"text")]);
+}
+
+#[tokio::test]
+async fn upload_cancelled_by_shutdown_is_resumed() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[]).await;
+    std::fs::write(h.local("a.txt"), b"text").unwrap();
+    h.events().await;
+    h.index.delete_ops_for_path("disk:/a.txt").await.unwrap();
+    h.engine.recover_after_restart().await.unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"text")]);
+}
+
+#[tokio::test]
+async fn independent_operations_run_in_parallel_and_related_ones_do_not() {
+    let _serial = SERIAL.lock().await;
+    let h = Harness::start(&[
+        ("disk:/Docs", None),
+        ("disk:/Docs/a.txt", Some(b"A")),
+        ("disk:/b.txt", Some(b"B")),
+    ])
+    .await;
+    h.disk.0.lock().unwrap().delay = Duration::from_millis(150);
+    h.engine.enqueue_download("disk:/Docs/a.txt").await.unwrap();
+    h.engine.enqueue_download("disk:/b.txt").await.unwrap();
+    h.engine.enqueue_mkdir("disk:/Docs").await.unwrap();
+    // The folder goes first, its file has to wait, the other file does not.
+    let (first, second, third) = tokio::join!(
+        h.engine.run_once(),
+        h.engine.run_once(),
+        h.engine.run_once()
+    );
+    assert_eq!(
+        (first.unwrap(), second.unwrap(), third.unwrap()),
+        (true, true, false)
+    );
+    let cached = |path: &str| h.cache.path().join(path).exists();
+    assert!(cached("disk:/b.txt") && !cached("disk:/Docs/a.txt"));
+    assert!(h.engine.run_once().await.unwrap());
+    assert!(cached("disk:/Docs/a.txt"));
+}
+
+#[tokio::test]
+async fn local_event_during_a_rejected_rename_does_not_block() {
+    let _serial = SERIAL.lock().await;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
+    h.disk.0.lock().unwrap().delay = Duration::from_millis(100);
+    h.fail("/move", Some(403));
+    h.rename("a.txt", "b.txt");
+    h.events().await;
+    let both = async {
+        tokio::join!(h.engine.run_once(), async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            h.engine.enqueue_delete("disk:/b.txt").await
+        })
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(5), both).await;
+    assert!(
+        finished.is_ok(),
+        "the rename and the local event block each other"
+    );
 }

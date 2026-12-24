@@ -157,18 +157,17 @@ async fn create_folder_uses_put() {
         .and(query_param("path", "/Docs/NewFolder"))
         .and(header("authorization", "OAuth test-token"))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-            "path": "/Docs/NewFolder",
-            "name": "NewFolder",
-            "type": "dir"
+            "href": "https://cloud-api.yandex.net/v1/disk/resources?path=disk%3A%2FDocs%2FNewFolder",
+            "method": "GET",
+            "templated": false
         })))
         .mount(&server)
         .await;
 
     let client = YadiskClient::with_base_url(&server.uri(), "test-token").unwrap();
-    let resource = client.create_folder("/Docs/NewFolder").await.unwrap();
+    let link = client.create_folder("/Docs/NewFolder").await.unwrap();
 
-    assert_eq!(resource.resource_type, ResourceType::Dir);
-    assert_eq!(resource.name, "NewFolder");
+    assert_eq!(link.method, "GET");
 }
 
 #[tokio::test]

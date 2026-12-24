@@ -206,9 +206,25 @@ async fn handle_local_event(
                 seen_uploads.insert(to.clone(), fp);
             }
         }
-        LocalEvent::Mkdir { .. } => {}
+        LocalEvent::Mkdir { path } => {
+            // The daemon itself creates local folders for remote ones.
+            if engine.is_known_remote_dir(path).await.unwrap_or(false) {
+                return;
+            }
+        }
     }
     eprintln!("[yadiskd] local event: {:?}", event);
+    if let LocalEvent::Upload { path } = &event {
+        // A running transfer must not read or replace a half-copied cache file.
+        let _paused = engine.quiesce_paths(&[path]).await;
+        if let Err(err) = mirror_local_event_to_cache(sync_root, cache_root, &event).await {
+            eprintln!("[yadiskd] local cache mirror error: {err}");
+        }
+        if let Err(err) = engine.enqueue_upload(path).await {
+            eprintln!("[yadiskd] local ingest error: {err}");
+        }
+        return;
+    }
     if let Err(err) = mirror_local_event_to_cache(sync_root, cache_root, &event).await {
         eprintln!("[yadiskd] local cache mirror error: {err}");
     }

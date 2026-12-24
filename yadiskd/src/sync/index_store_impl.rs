@@ -25,6 +25,11 @@ impl IndexStore {
         Ok(store)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     pub async fn init(&self) -> Result<(), IndexError> {
         sqlx::query("PRAGMA foreign_keys = ON")
             .execute(&self.pool)
@@ -347,6 +352,8 @@ impl IndexStore {
         }
     }
 
+    /// Adds an operation or refreshes the queued one. If the same operation is
+    /// running right now, it will run once more.
     pub async fn enqueue_op(&self, op: &Operation) -> Result<i64, IndexError> {
         let result = sqlx::query(
             "INSERT INTO ops_queue (kind, path, payload, attempt, retry_at, priority) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -354,7 +361,8 @@ impl IndexStore {
                 payload = excluded.payload,
                 attempt = MIN(ops_queue.attempt, excluded.attempt),
                 retry_at = excluded.retry_at,
-                priority = MAX(ops_queue.priority, excluded.priority)",
+                priority = MAX(ops_queue.priority, excluded.priority),
+                in_progress = 0",
         )
             .bind(operation_kind_as_str(&op.kind))
             .bind(&op.path)
@@ -395,6 +403,17 @@ impl IndexStore {
         Ok(())
     }
 
+    /// Forgets a finished operation, unless it was requested again meanwhile.
+    pub async fn complete_op(&self, op: &Operation) -> Result<(), IndexError> {
+        sqlx::query("DELETE FROM ops_queue WHERE kind = ?1 AND path = ?2 AND in_progress = 1")
+            .bind(operation_kind_as_str(&op.kind))
+            .bind(&op.path)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Schedules another attempt of a failed operation.
     pub async fn requeue_op(
         &self,
         op: &Operation,
@@ -405,27 +424,100 @@ impl IndexStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let mut op = op.clone();
-        op.attempt = op.attempt.saturating_add(1);
-        op.retry_at = Some(retry_at);
-        self.enqueue_op(&op).await?;
+        self.schedule_retry(op, retry_at).await?;
+        // A path being deleted has to stay hidden until the server agrees.
+        if op.kind == OperationKind::Delete {
+            return Ok(());
+        }
         if let Some(item) = self.get_item_by_path(&op.path).await? {
+            let previous = self.get_state(item.id).await?;
+            let was_dirty = previous.as_ref().is_some_and(|state| state.dirty);
             self.set_state_with_meta(
                 item.id,
                 FileState::Error,
-                true,
+                previous.is_none_or(|state| state.pinned),
                 last_error,
                 StateMeta {
                     retry_at: Some(retry_at),
                     last_success_at: None,
                     last_error_at: Some(now),
                     last_accessed: None,
-                    dirty: matches!(op.kind, OperationKind::Upload | OperationKind::Mkdir),
+                    dirty: was_dirty
+                        || matches!(op.kind, OperationKind::Upload | OperationKind::Mkdir),
                 },
             )
             .await?;
         }
         Ok(())
+    }
+
+    async fn schedule_retry(&self, op: &Operation, retry_at: i64) -> Result<(), IndexError> {
+        sqlx::query(
+            "INSERT INTO ops_queue (kind, path, payload, attempt, retry_at, priority)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(kind, path) DO UPDATE SET
+                attempt = excluded.attempt,
+                retry_at = excluded.retry_at,
+                in_progress = 0
+             WHERE ops_queue.in_progress = 1",
+        )
+        .bind(operation_kind_as_str(&op.kind))
+        .bind(&op.path)
+        .bind(&op.payload)
+        .bind(op.attempt.saturating_add(1))
+        .bind(retry_at)
+        .bind(op.priority)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Returns operations interrupted by a crash or shutdown to the queue. Must
+    /// run before any operation starts.
+    pub async fn reset_interrupted_ops(&self) -> Result<u64, IndexError> {
+        let result = sqlx::query("UPDATE ops_queue SET in_progress = 0 WHERE in_progress != 0")
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Makes delayed operations run now, for example when the network is back.
+    pub async fn clear_retry_delays(&self) -> Result<(), IndexError> {
+        sqlx::query("UPDATE ops_queue SET retry_at = NULL, attempt = 0 WHERE retry_at IS NOT NULL")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Paths that still wait for some work, although nothing is queued for them.
+    pub async fn list_orphaned_paths(&self) -> Result<Vec<String>, IndexError> {
+        let rows = sqlx::query(
+            "SELECT i.path FROM items i
+             JOIN states s ON s.item_id = i.id
+             WHERE (s.dirty = 1 OR s.state = 'syncing')
+                AND NOT EXISTS (
+                    SELECT 1 FROM ops_queue o WHERE o.path = i.path AND o.kind != 'move'
+                )
+             ORDER BY i.path ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| row.try_get::<String, _>("path").map_err(IndexError::from))
+            .collect()
+    }
+
+    /// Paths whose deletion failed and waits for another attempt.
+    pub async fn list_delayed_deletes(&self) -> Result<Vec<String>, IndexError> {
+        let rows = sqlx::query(
+            "SELECT path FROM ops_queue
+             WHERE kind = 'delete' AND retry_at > CAST(strftime('%s','now') AS INTEGER)",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| row.try_get::<String, _>("path").map_err(IndexError::from))
+            .collect()
     }
 
     pub async fn has_op(&self, kind: OperationKind, path: &str) -> Result<bool, IndexError> {
@@ -453,25 +545,11 @@ impl IndexStore {
         self.enqueue_op(&op).await
     }
 
-    /// Puts a move back at the head of the queue. `dequeue_op` holds everything
-    /// else until `retry_at`, because later operations use the new paths.
+    /// Delays a failed move. It keeps its place in the queue, and `dequeue_op`
+    /// holds everything else until `retry_at`, because later operations use the
+    /// new paths.
     pub async fn requeue_move(&self, op: &Operation, retry_at: i64) -> Result<(), IndexError> {
-        let key = self.unique_move_key(&op.path).await?;
-        sqlx::query(
-            "INSERT INTO ops_queue (id, kind, path, payload, attempt, retry_at, priority)
-             VALUES (
-                (SELECT COALESCE(MIN(id), 1) - 1 FROM ops_queue),
-                'move', ?1, ?2, ?3, ?4, ?5
-             )",
-        )
-        .bind(key)
-        .bind(&op.payload)
-        .bind(op.attempt.saturating_add(1))
-        .bind(retry_at)
-        .bind(op.priority)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.schedule_retry(op, retry_at).await
     }
 
     async fn unique_move_key(&self, path: &str) -> Result<String, IndexError> {
@@ -552,41 +630,54 @@ impl IndexStore {
     }
 
     pub async fn dequeue_op(&self) -> Result<Option<Operation>, IndexError> {
-        let row = sqlx::query(
-            "SELECT id, kind, path, payload, attempt, retry_at, priority
-             FROM ops_queue
-             WHERE (retry_at IS NULL OR retry_at <= CAST(strftime('%s','now') AS INTEGER))
-                AND NOT EXISTS (
-                    SELECT 1 FROM ops_queue
-                    WHERE kind = 'move'
-                        AND retry_at > CAST(strftime('%s','now') AS INTEGER)
-                )
-             ORDER BY priority DESC, id ASC
-             LIMIT 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+        self.dequeue_op_where(|_| true).await
+    }
 
-        let Some(row) = row else {
+    /// Starts the first due operation accepted by `can_run`. It stays in the
+    /// database, marked as running, until `complete_op` or `requeue_op`.
+    pub async fn dequeue_op_where(
+        &self,
+        mut can_run: impl FnMut(&Operation) -> bool + Send,
+    ) -> Result<Option<Operation>, IndexError> {
+        let mut found = None;
+        {
+            let mut rows = sqlx::query(
+                "SELECT id, kind, path, payload, attempt, retry_at, priority
+                 FROM ops_queue
+                 WHERE in_progress = 0
+                    AND (retry_at IS NULL OR retry_at <= CAST(strftime('%s','now') AS INTEGER))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM ops_queue
+                        WHERE kind = 'move'
+                            AND retry_at > CAST(strftime('%s','now') AS INTEGER)
+                    )
+                 ORDER BY priority DESC, id ASC",
+            )
+            .fetch(&self.pool);
+            while let Some(row) = rows.try_next().await? {
+                let kind: String = row.try_get("kind")?;
+                let operation = Operation {
+                    kind: parse_operation_kind(&kind)?,
+                    path: row.try_get("path")?,
+                    payload: row.try_get("payload")?,
+                    attempt: row.try_get("attempt")?,
+                    retry_at: row.try_get("retry_at")?,
+                    priority: row.try_get("priority")?,
+                };
+                if can_run(&operation) {
+                    let id: i64 = row.try_get("id")?;
+                    found = Some((id, operation));
+                    break;
+                }
+            }
+        }
+        let Some((id, operation)) = found else {
             return Ok(None);
         };
-
-        let id: i64 = row.try_get("id")?;
-        let kind: String = row.try_get("kind")?;
-        let operation = Operation {
-            kind: parse_operation_kind(&kind)?,
-            path: row.try_get("path")?,
-            payload: row.try_get("payload")?,
-            attempt: row.try_get("attempt")?,
-            retry_at: row.try_get("retry_at")?,
-            priority: row.try_get("priority")?,
-        };
-
-        sqlx::query("DELETE FROM ops_queue WHERE id = ?1")
+        sqlx::query("UPDATE ops_queue SET in_progress = 1 WHERE id = ?1")
             .bind(id)
             .execute(&self.pool)
             .await?;
-
         Ok(Some(operation))
     }
 
@@ -594,7 +685,9 @@ impl IndexStore {
         let row = sqlx::query(
             "SELECT 1
              FROM ops_queue
-             WHERE retry_at IS NULL OR retry_at <= CAST(strftime('%s','now') AS INTEGER)
+             WHERE in_progress = 1
+                OR retry_at IS NULL
+                OR retry_at <= CAST(strftime('%s','now') AS INTEGER)
              LIMIT 1",
         )
         .fetch_optional(&self.pool)

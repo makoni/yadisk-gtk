@@ -1,7 +1,8 @@
 use std::{
     env, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use futures_util::StreamExt;
@@ -24,6 +25,8 @@ pub enum TransferError {
     Url(#[from] url::ParseError),
     #[error("concurrency limiter is closed")]
     ConcurrencyClosed,
+    #[error("transfer stalled: no data for too long")]
+    Stalled,
     #[error("transfer cancelled")]
     Cancelled,
     #[error("download integrity check failed: expected {expected_md5}, got {actual_md5}")]
@@ -38,12 +41,15 @@ pub struct TransferClient {
     http: Client,
     download_limit: Arc<Semaphore>,
     upload_limit: Arc<Semaphore>,
+    idle_timeout: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct TransferConfig {
     pub download_concurrency: usize,
     pub upload_concurrency: usize,
+    /// Longest time a transfer may go without moving any data.
+    pub idle_timeout: Duration,
 }
 
 impl Default for TransferConfig {
@@ -51,6 +57,7 @@ impl Default for TransferConfig {
         Self {
             download_concurrency: read_limit("YADISK_DOWNLOAD_CONCURRENCY", 4),
             upload_concurrency: read_limit("YADISK_UPLOAD_CONCURRENCY", 2),
+            idle_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -62,9 +69,13 @@ impl TransferClient {
 
     pub fn with_config(config: TransferConfig) -> Self {
         Self {
-            http: Client::new(),
+            http: Client::builder()
+                .connect_timeout(Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
             download_limit: Arc::new(Semaphore::new(config.download_concurrency.max(1))),
             upload_limit: Arc::new(Semaphore::new(config.upload_concurrency.max(1))),
+            idle_timeout: config.idle_timeout,
         }
     }
 
@@ -100,16 +111,10 @@ impl TransferClient {
             .await
             .map_err(|_| TransferError::ConcurrencyClosed)?;
         let url = Url::parse(href)?;
-        let request = self.http.get(url).send();
-        let response = if let Some(token) = cancel {
-            tokio::select! {
-                _ = token.cancelled() => return Err(TransferError::Cancelled),
-                response = request => response?,
-            }
-        } else {
-            request.await?
-        }
-        .error_for_status()?;
+        let response = self
+            .guard(cancel, self.http.get(url).send())
+            .await??
+            .error_for_status()?;
 
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -119,17 +124,15 @@ impl TransferClient {
         let mut stream = response.bytes_stream();
         let mut md5 = expected_md5.map(|_| Context::new());
 
-        while let Some(chunk) = if let Some(token) = cancel {
-            tokio::select! {
-                _ = token.cancelled() => {
+        loop {
+            let chunk = match self.guard(cancel, stream.next()).await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(err) => {
                     let _ = tokio::fs::remove_file(&partial).await;
-                    return Err(TransferError::Cancelled);
+                    return Err(err);
                 }
-                chunk = stream.next() => chunk,
-            }
-        } else {
-            stream.next().await
-        } {
+            };
             let chunk = chunk?;
             file.write_all(&chunk).await?;
             if let Some(ctx) = md5.as_mut() {
@@ -176,19 +179,56 @@ impl TransferClient {
             .map_err(|_| TransferError::ConcurrencyClosed)?;
         let url = Url::parse(href)?;
         let file = tokio::fs::File::open(source).await?;
-        let stream = ReaderStream::new(file);
+        let last_progress = Arc::new(Mutex::new(Instant::now()));
+        let progress = Arc::clone(&last_progress);
+        let stream = ReaderStream::new(file).inspect(move |_| {
+            *progress.lock().expect("progress mutex poisoned") = Instant::now();
+        });
         let body = reqwest::Body::wrap_stream(stream);
-        let request = self.http.put(url).body(body).send();
-        let response = if let Some(token) = cancel {
-            tokio::select! {
-                _ = token.cancelled() => return Err(TransferError::Cancelled),
-                response = request => response?,
+        let stalled = async {
+            loop {
+                let idle = last_progress
+                    .lock()
+                    .expect("progress mutex poisoned")
+                    .elapsed();
+                let Some(left) = self.idle_timeout.checked_sub(idle) else {
+                    return;
+                };
+                tokio::time::sleep(left.max(Duration::from_millis(1))).await;
             }
-        } else {
-            request.await?
+        };
+        let cancelled = async {
+            match cancel {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let response = tokio::select! {
+            _ = cancelled => return Err(TransferError::Cancelled),
+            _ = stalled => return Err(TransferError::Stalled),
+            response = self.http.put(url).body(body).send() => response?,
         };
         response.error_for_status()?;
         Ok(())
+    }
+
+    /// Waits for one step of a download, unless it is cancelled or takes too long.
+    async fn guard<T>(
+        &self,
+        cancel: Option<&CancellationToken>,
+        step: impl Future<Output = T>,
+    ) -> Result<T, TransferError> {
+        let cancelled = async {
+            match cancel {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = cancelled => Err(TransferError::Cancelled),
+            _ = tokio::time::sleep(self.idle_timeout) => Err(TransferError::Stalled),
+            value = step => Ok(value),
+        }
     }
 
     #[allow(dead_code)]
@@ -198,6 +238,7 @@ impl TransferClient {
             http,
             download_limit: Arc::new(Semaphore::new(config.download_concurrency.max(1))),
             upload_limit: Arc::new(Semaphore::new(config.upload_concurrency.max(1))),
+            idle_timeout: config.idle_timeout,
         }
     }
 
@@ -300,6 +341,27 @@ mod tests {
 
         assert!(matches!(err, TransferError::IntegrityMismatch { .. }));
         assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn silent_connections_do_not_hang_transfers() {
+        // Accepts connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let href = format!("http://{}/file", listener.local_addr().unwrap());
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("file.bin");
+        std::fs::write(&file, b"payload").unwrap();
+        let client = TransferClient::with_config(TransferConfig {
+            idle_timeout: Duration::from_millis(200),
+            ..TransferConfig::default()
+        });
+
+        let download = client
+            .download_to_path(&href, &dir.path().join("out"))
+            .await;
+        assert!(matches!(download, Err(TransferError::Stalled)));
+        let upload = client.upload_from_path(&href, &file).await;
+        assert!(matches!(upload, Err(TransferError::Stalled)));
     }
 
     #[tokio::test]
