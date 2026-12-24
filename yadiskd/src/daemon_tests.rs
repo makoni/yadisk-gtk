@@ -60,6 +60,8 @@ async fn sync_root_identity_changes_after_recreate() {
     let sync_root = temp.path().join("sync");
     tokio::fs::create_dir_all(&sync_root).await.unwrap();
     let first = sync_root_identity(&sync_root).await.unwrap();
+    // Creation time has the resolution of a kernel tick.
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     tokio::fs::remove_dir_all(&sync_root).await.unwrap();
     tokio::fs::create_dir_all(&sync_root).await.unwrap();
@@ -70,11 +72,23 @@ async fn sync_root_identity_changes_after_recreate() {
 
 #[test]
 fn refresh_is_requested_when_sync_root_is_restored_or_replaced() {
-    let current = Some(SyncRootIdentity { dev: 1, ino: 2 });
-    let replaced = Some(SyncRootIdentity { dev: 1, ino: 3 });
+    let identity = |ino, created_secs| {
+        Some(SyncRootIdentity {
+            dev: 1,
+            ino,
+            created: Some(std::time::UNIX_EPOCH + Duration::from_secs(created_secs)),
+        })
+    };
+    let current = identity(2, 10);
+    let replaced = identity(3, 10);
+    let replaced_with_same_inode = identity(2, 20);
 
     assert!(should_refresh_materialized_sync_root(None, current));
     assert!(should_refresh_materialized_sync_root(current, replaced));
+    assert!(should_refresh_materialized_sync_root(
+        current,
+        replaced_with_same_inode
+    ));
     assert!(!should_refresh_materialized_sync_root(current, current));
     assert!(!should_refresh_materialized_sync_root(current, None));
 }
@@ -683,9 +697,15 @@ async fn materialize_creates_placeholder_tree_from_index() {
 
     let client = YadiskClient::with_base_url("http://127.0.0.1:9", "token").unwrap();
     let engine = SyncEngine::new(client, index, sync_dir.path().to_path_buf());
-    let count = materialize_sync_tree(&engine, sync_dir.path(), sync_dir.path(), "/")
-        .await
-        .unwrap();
+    let count = materialize_sync_tree(
+        &engine,
+        sync_dir.path(),
+        sync_dir.path(),
+        "/",
+        &mut MaterializeHistory::default(),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(count, 2);
     assert!(
@@ -736,9 +756,15 @@ async fn materialize_copies_cached_file_to_sync_tree() {
 
     let client = YadiskClient::with_base_url("http://127.0.0.1:9", "token").unwrap();
     let engine = SyncEngine::new(client, index, cache_dir.path().to_path_buf());
-    materialize_sync_tree(&engine, sync_dir.path(), cache_dir.path(), "/")
-        .await
-        .unwrap();
+    materialize_sync_tree(
+        &engine,
+        sync_dir.path(),
+        cache_dir.path(),
+        "/",
+        &mut MaterializeHistory::default(),
+    )
+    .await
+    .unwrap();
 
     let local = sync_dir.path().join("Docs/A.txt");
     assert_eq!(tokio::fs::read(local).await.unwrap(), b"hello");
@@ -810,9 +836,15 @@ async fn materialize_updates_existing_files_for_state_transitions() {
 
     let client = YadiskClient::with_base_url("http://127.0.0.1:9", "token").unwrap();
     let engine = SyncEngine::new(client, index, cache_dir.path().to_path_buf());
-    materialize_sync_tree(&engine, sync_dir.path(), cache_dir.path(), "/")
-        .await
-        .unwrap();
+    materialize_sync_tree(
+        &engine,
+        sync_dir.path(),
+        cache_dir.path(),
+        "/",
+        &mut MaterializeHistory::default(),
+    )
+    .await
+    .unwrap();
 
     let cloud_meta = tokio::fs::metadata(local_docs.join("CloudOnly.txt"))
         .await
@@ -856,9 +888,15 @@ async fn materialize_skips_missing_syncing_files() {
 
     let client = YadiskClient::with_base_url("http://127.0.0.1:9", "token").unwrap();
     let engine = SyncEngine::new(client, index, cache_dir.path().to_path_buf());
-    materialize_sync_tree(&engine, sync_dir.path(), cache_dir.path(), "/")
-        .await
-        .unwrap();
+    materialize_sync_tree(
+        &engine,
+        sync_dir.path(),
+        cache_dir.path(),
+        "/",
+        &mut MaterializeHistory::default(),
+    )
+    .await
+    .unwrap();
 
     assert!(
         tokio::fs::metadata(sync_dir.path().join("Docs/Deleting.txt"))

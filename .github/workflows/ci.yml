@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # libfuse3-dev is not needed: fuser talks to the kernel directly.
+  BUILD_PACKAGES: pkg-config libdbus-1-dev libgtk-4-dev libadwaita-1-dev libnautilus-extension-dev
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: Format and clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Pinned: every Rust release adds lints that would break unrelated changes.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          read -ra packages <<<"$BUILD_PACKAGES"
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+      - uses: Swatinem/rust-cache@v2
+      # The FUSE mount and the Nautilus plugin exist only behind features.
+      - name: Clippy, default features
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy, all features
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Build check, UI without GTK
+        run: cargo check -p yadisk-ui --no-default-features --locked
+
+  test:
+    name: Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          read -ra packages <<<"$BUILD_PACKAGES"
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build all binaries and the Nautilus extension
+        run: cargo build --workspace --all-features --locked
+      - name: Run all tests
+        run: cargo test --workspace --all-features --locked --no-fail-fast
+      - name: Run token storage tests in Flatpak mode
+        env:
+          FLATPAK_ID: me.spaceinbox.yadisk.Gtk
+          YADISK_ENABLE_SECRET_PORTAL: "1"
+        run: cargo test --workspace --all-features --locked storage
+      - name: Check Nautilus extension entry points
+        run: |
+          symbols="$(nm -D --defined-only target/debug/libyadisk_nautilus.so)"
+          for name in initialize shutdown list_types; do
+            grep -w "nautilus_module_${name}" <<<"$symbols"
+          done
+
+  packaging:
+    name: Packaging files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends appstream desktop-file-utils gettext shellcheck
+      - name: Check workflows
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.7 -color
+      - name: Check shell scripts
+        run: shellcheck packaging/host/*.sh
+      - name: Check desktop file and metainfo
+        run: |
+          desktop-file-validate packaging/share/applications/*.desktop
+          appstreamcli validate --no-net packaging/share/metainfo/*.xml
+      - name: Check translations
+        run: |
+          while read -r lang; do
+            if [[ -n "$lang" && "$lang" != \#* ]]; then
+              msgfmt --check -o /dev/null "po/${lang}.po"
+              msgcmp "po/${lang}.po" po/yadisk-gtk.pot
+            fi
+          done < <(cat po/LINGUAS; echo)
+      - name: Check JSON and TOML syntax
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, tomllib
+          for path in pathlib.Path("packaging").rglob("*"):
+              if path.suffix == ".json":
+                  json.loads(path.read_text())
+              elif path.suffix == ".toml":
+                  tomllib.loads(path.read_text())
+          PY
+      - name: Check systemd units
+        run: |
+          # `verify` requires the binaries named in ExecStart to exist.
+          mkdir -p ~/.local/bin
+          for name in yadiskd yadisk-fuse; do
+            install -m 755 /bin/true ~/.local/bin/"$name"
+          done
+          systemd-analyze --user verify packaging/systemd/*.service packaging/systemd/*.path

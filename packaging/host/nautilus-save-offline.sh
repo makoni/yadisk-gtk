@@ -10,10 +10,10 @@ map_remote_path() {
   local local_path="$1"
   local clean_sync="${SYNC_ROOT%/}"
   local clean_local="${local_path%/}"
-  if [[ "${clean_local}" != "${clean_sync}"* ]]; then
+  if [[ "${clean_local}/" != "${clean_sync}/"* ]]; then
     return 1
   fi
-  local rel="${clean_local#${clean_sync}}"
+  local rel="${clean_local#"${clean_sync}"}"
   rel="${rel#/}"
   printf 'disk:/%s' "${rel}"
 }

@@ -171,6 +171,52 @@ fn read_bool_env(name: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+async fn handle_local_event(
+    engine: &SyncEngine,
+    sync_root: &Path,
+    cache_root: &Path,
+    remote_root: &str,
+    seen_uploads: &mut HashMap<String, (u64, u128)>,
+    event: LocalEvent,
+) {
+    let event = normalize_local_event_for_remote_root(event, remote_root);
+    if should_ignore_local_event(&event) {
+        return;
+    }
+    match &event {
+        LocalEvent::Upload { path } => {
+            if should_skip_local_upload_event(engine, sync_root, cache_root, path).await {
+                return;
+            }
+            let Some(fp) = upload_fingerprint(sync_root, path).await else {
+                return;
+            };
+            if !should_process_upload_event(seen_uploads, path, fp) {
+                return;
+            }
+        }
+        LocalEvent::Delete { path } => {
+            if engine.state_for_path(path).await.ok().flatten().is_none() {
+                return;
+            }
+            seen_uploads.remove(path);
+        }
+        LocalEvent::Move { from, to } => {
+            if let Some(fp) = seen_uploads.remove(from) {
+                seen_uploads.insert(to.clone(), fp);
+            }
+        }
+        LocalEvent::Mkdir { .. } => {}
+    }
+    eprintln!("[yadiskd] local event: {:?}", event);
+    if let Err(err) = mirror_local_event_to_cache(sync_root, cache_root, &event).await {
+        eprintln!("[yadiskd] local cache mirror error: {err}");
+    }
+    if let Err(err) = engine.ingest_local_event(event).await {
+        eprintln!("[yadiskd] local ingest error: {err}");
+    }
+}
+
 async fn mirror_local_event_to_cache(
     sync_root: &Path,
     cache_root: &Path,
@@ -268,6 +314,13 @@ async fn should_skip_local_upload_event(
                 return false;
             };
             local_md5 == cache_md5
+        }
+        // An empty placeholder whose download is pending or has failed.
+        crate::sync::engine::PathDisplayState::Syncing
+        | crate::sync::engine::PathDisplayState::Error => {
+            meta.is_file()
+                && meta.len() == 0
+                && engine.is_unmodified_remote_file(path).await.unwrap_or(false)
         }
         _ => false,
     }
@@ -384,12 +437,48 @@ fn should_ignore_local_event(event: &LocalEvent) -> bool {
     }
 }
 
+/// Remembers what the previous passes put on disk. Local events arrive with a
+/// delay, so a path that has just disappeared or just became stale is left alone
+/// for one pass: the user may have renamed, deleted or recreated it.
+#[derive(Default)]
+struct MaterializeHistory {
+    materialized: HashSet<PathBuf>,
+    missing: HashSet<PathBuf>,
+    stale: HashSet<PathBuf>,
+}
+
+impl MaterializeHistory {
+    fn begin_pass(&mut self) -> HashSet<PathBuf> {
+        std::mem::take(&mut self.missing)
+    }
+
+    fn just_disappeared(&mut self, path: &Path, missing_before: &HashSet<PathBuf>) -> bool {
+        if !self.materialized.contains(path) || missing_before.contains(path) {
+            return false;
+        }
+        self.missing.insert(path.to_path_buf());
+        true
+    }
+
+    /// Records the paths of a finished pass and returns those that have been
+    /// stale for two passes in a row and can be removed.
+    fn finish_pass(&mut self, current: HashSet<PathBuf>) -> HashSet<PathBuf> {
+        let newly_stale = self.materialized.difference(&current).cloned().collect();
+        let mut removable = std::mem::replace(&mut self.stale, newly_stale);
+        removable.retain(|path| !current.contains(path));
+        self.materialized = current;
+        removable
+    }
+}
+
 async fn materialize_sync_tree(
     engine: &SyncEngine,
     sync_root: &Path,
     cache_root: &Path,
     remote_root: &str,
+    history: &mut MaterializeHistory,
 ) -> anyhow::Result<usize> {
+    let missing_before = history.begin_pass();
     let items = engine.list_items_by_prefix(remote_root).await?;
     let states: HashMap<_, _> = engine
         .list_states_by_prefix(remote_root)
@@ -401,6 +490,11 @@ async fn materialize_sync_tree(
 
     for item in &items {
         let local_path = sync_path_for(sync_root, &item.path)?;
+        if !tokio::fs::try_exists(&local_path).await?
+            && history.just_disappeared(&local_path, &missing_before)
+        {
+            continue;
+        }
         if item.item_type == crate::sync::index::ItemType::Dir {
             tokio::fs::create_dir_all(&local_path).await?;
             touched_dirs.insert(local_path);
@@ -440,7 +534,9 @@ async fn materialize_sync_tree(
             continue;
         }
 
-        if matches!(state, Some(FileState::Cached)) {
+        // A failed upload has its only copy in the cache; an empty placeholder
+        // would be uploaded in its place.
+        if matches!(state, Some(FileState::Cached | FileState::Error)) {
             let cache_path = crate::sync::paths::cache_path_for(cache_root, &item.path)?;
             if tokio::fs::try_exists(&cache_path).await? {
                 match tokio::fs::copy(&cache_path, &local_path).await {
@@ -659,6 +755,8 @@ fn error_contains_enosys(err: &anyhow::Error) -> bool {
 struct SyncRootIdentity {
     dev: u64,
     ino: u64,
+    /// File systems such as ext4 may give a recreated folder the same inode.
+    created: Option<std::time::SystemTime>,
 }
 
 async fn is_sync_root_available(sync_root: &Path) -> bool {
@@ -676,6 +774,7 @@ async fn sync_root_identity(sync_root: &Path) -> Option<SyncRootIdentity> {
     Some(SyncRootIdentity {
         dev: meta.dev(),
         ino: meta.ino(),
+        created: meta.created().ok(),
     })
 }
 

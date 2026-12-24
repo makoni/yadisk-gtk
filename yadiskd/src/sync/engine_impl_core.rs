@@ -34,7 +34,20 @@ impl SyncEngine {
     }
 
     pub async fn sync_directory_incremental(&self, path: &str) -> Result<SyncDelta, EngineError> {
+        // Until a local rename reaches the server the listing still has the old
+        // paths, and applying it would undo the rename locally.
+        let epoch = self.structure_epoch.load(Ordering::SeqCst);
+        if self.index.has_pending_move().await? {
+            return Ok(SyncDelta::default());
+        }
         let remote_items = self.collect_remote_tree(path).await?;
+        let _structure = self.structure_lock.lock().await;
+        if self.structure_epoch.load(Ordering::SeqCst) != epoch
+            || self.is_move_running()
+            || self.index.has_pending_move().await?
+        {
+            return Ok(SyncDelta::default());
+        }
         let local_items = self.index.list_items_by_prefix(path).await?;
         let local_by_path: HashMap<String, _> = local_items
             .iter()
@@ -78,7 +91,15 @@ impl SyncEngine {
                 && let Some(previous) = local_by_resource_id.get(resource_id)
                 && previous.path != item.path
             {
-                if let Some(prev_state) = self.index.get_state(previous.id).await? {
+                if let Some(mut prev_state) = self.index.get_state(previous.id).await? {
+                    // Without its content at the new path a cached file would be
+                    // recreated empty and then uploaded over the remote one.
+                    if input.item_type == ItemType::File
+                        && !self.relocate_cache(&previous.path, &item.path).await
+                        && matches!(prev_state.state, FileState::Cached)
+                    {
+                        prev_state.state = FileState::CloudOnly;
+                    }
                     self.index
                         .set_state_with_meta(
                             record.id,
@@ -137,11 +158,15 @@ impl SyncEngine {
             {
                 continue;
             }
-            if old.resource_id.is_none()
-                && let Some(state) = self.index.get_state(old.id).await?
-                && matches!(state.state, FileState::Syncing | FileState::Cached)
-            {
-                continue;
+            // Dropping an item makes the daemon trash its local copy, so keep
+            // everything whose content has not reached the cloud yet.
+            if let Some(state) = self.index.get_state(old.id).await? {
+                let never_seen_remotely =
+                    old.resource_id.is_none() && !matches!(state.state, FileState::CloudOnly);
+                let has_local_changes = old.item_type == ItemType::File && state.dirty;
+                if never_seen_remotely || has_local_changes {
+                    continue;
+                }
             }
             self.index.delete_item_by_path(&old.path).await?;
             delta.deleted += 1;
@@ -208,7 +233,16 @@ impl SyncEngine {
                 .await?
         };
         self.index
-            .set_state(item.id, FileState::Syncing, true, None)
+            .set_state_with_meta(
+                item.id,
+                FileState::Syncing,
+                true,
+                None,
+                StateMeta {
+                    dirty: true,
+                    ..StateMeta::default()
+                },
+            )
             .await?;
         Ok(self
             .index
@@ -243,7 +277,16 @@ impl SyncEngine {
                 .await?
         };
         self.index
-            .set_state(item.id, FileState::Syncing, true, None)
+            .set_state_with_meta(
+                item.id,
+                FileState::Syncing,
+                true,
+                None,
+                StateMeta {
+                    dirty: true,
+                    ..StateMeta::default()
+                },
+            )
             .await?;
         Ok(self
             .index
@@ -259,6 +302,52 @@ impl SyncEngine {
     }
 
     pub async fn enqueue_delete(&self, path: &str) -> Result<i64, EngineError> {
+        let _structure = self.quiesce_paths(&[path]).await;
+        self.enqueue_delete_locked(path).await
+    }
+
+    /// Stops the worker from touching `paths`: cancels related transfers and
+    /// waits for a related running operation. No new operation starts while the
+    /// returned guard is alive.
+    async fn quiesce_paths(&self, paths: &[&str]) -> AsyncMutexGuard<'_, ()> {
+        let guard = self.structure_lock.lock().await;
+        while self.is_op_running_for(paths) {
+            self.cancel_transfers_overlapping(paths);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        guard
+    }
+
+    fn is_op_running_for(&self, paths: &[&str]) -> bool {
+        self.current_op
+            .lock()
+            .expect("current op mutex poisoned")
+            .as_ref()
+            .is_some_and(|op| {
+                op.paths
+                    .iter()
+                    .any(|running| paths.iter().any(|path| paths_overlap(running, path)))
+            })
+    }
+
+    fn is_move_running(&self) -> bool {
+        self.current_op
+            .lock()
+            .expect("current op mutex poisoned")
+            .as_ref()
+            .is_some_and(|op| op.is_move)
+    }
+
+    fn cancel_transfers_overlapping(&self, paths: &[&str]) {
+        self.active_transfers
+            .lock()
+            .expect("transfer mutex poisoned")
+            .iter()
+            .filter(|(running, _)| paths.iter().any(|path| paths_overlap(running, path)))
+            .for_each(|(_, token)| token.cancel());
+    }
+
+    async fn enqueue_delete_locked(&self, path: &str) -> Result<i64, EngineError> {
         self.index.delete_ops_for_path(path).await?;
         self.cancel_transfer(path);
         if let Some(item) = self.index.get_item_by_path(path).await? {
@@ -290,6 +379,7 @@ impl SyncEngine {
             path: to.to_string(),
             overwrite: true,
             action: action.to_string(),
+            index_relocated: false,
         })
         .map_err(|_| EngineError::OperationFailed)?;
         Ok(self
@@ -310,8 +400,101 @@ impl SyncEngine {
             LocalEvent::Upload { path } => self.enqueue_upload(&path).await,
             LocalEvent::Mkdir { path } => self.enqueue_mkdir(&path).await,
             LocalEvent::Delete { path } => self.enqueue_delete(&path).await,
-            LocalEvent::Move { from, to } => self.enqueue_move(&from, &to, "move").await,
+            LocalEvent::Move { from, to } => self.ingest_local_move(&from, &to).await,
         }
+    }
+
+    /// Applies a rename that already happened on disk. The index follows at once,
+    /// otherwise the daemon would recreate the old path; the server follows
+    /// through the queue.
+    async fn ingest_local_move(&self, from: &str, to: &str) -> Result<i64, EngineError> {
+        let _structure = self.quiesce_paths(&[from, to]).await;
+        let Some(source) = self.index.get_item_by_path(from).await? else {
+            return self.enqueue_upload(to).await;
+        };
+        let source_state = self.index.get_state(source.id).await?;
+        let has_content = source_state
+            .as_ref()
+            .is_some_and(|state| state.dirty || matches!(state.state, FileState::Cached));
+
+        // Saving through a temporary file: the target keeps its identity and
+        // sync baseline and simply gets new content.
+        if source.item_type == ItemType::File
+            && has_content
+            && let Some(target) = self.index.get_item_by_path(to).await?
+            && target.item_type == ItemType::File
+        {
+            self.enqueue_delete_locked(from).await?;
+            return self.enqueue_upload(to).await;
+        }
+
+        let creation = match source.item_type {
+            ItemType::File => OperationKind::Upload,
+            ItemType::Dir => OperationKind::Mkdir,
+        };
+        let known_remotely = source.resource_id.is_some()
+            || source.last_synced_hash.is_some()
+            || source.last_synced_modified.is_some();
+        let never_uploaded = !known_remotely
+            && (self.index.has_op(creation, from).await?
+                || source.item_type == ItemType::File
+                    && source_state.as_ref().is_some_and(|state| state.dirty));
+
+        self.index.relocate_tree(from, to).await?;
+        self.structure_epoch.fetch_add(1, Ordering::SeqCst);
+
+        let mut op_id = 0;
+        if !never_uploaded {
+            let payload = serde_json::to_string(&MovePayload {
+                from: from.to_string(),
+                path: to.to_string(),
+                overwrite: true,
+                action: default_move_action(),
+                index_relocated: true,
+            })
+            .map_err(|_| EngineError::OperationFailed)?;
+            op_id = self
+                .index
+                .enqueue_move_op(&Operation {
+                    kind: OperationKind::Move,
+                    path: to.to_string(),
+                    payload: Some(payload),
+                    attempt: 0,
+                    retry_at: None,
+                    priority: 60,
+                })
+                .await?;
+        }
+        // Uploads interrupted above are no longer queued.
+        for item in self.index.list_items_by_prefix(to).await? {
+            if item.item_type == ItemType::File
+                && self
+                    .index
+                    .get_state(item.id)
+                    .await?
+                    .is_some_and(|state| state.dirty)
+            {
+                op_id = self.enqueue_upload(&item.path).await?;
+            }
+        }
+        Ok(op_id)
+    }
+
+    /// Moves a cached copy along with its item. Returns whether the content is
+    /// available at the new path.
+    async fn relocate_cache(&self, from: &str, to: &str) -> bool {
+        let (Ok(source), Ok(target)) = (
+            cache_path_for(&self.cache_root, from),
+            cache_path_for(&self.cache_root, to),
+        ) else {
+            return false;
+        };
+        if let Some(parent) = target.parent()
+            && tokio::fs::create_dir_all(parent).await.is_err()
+        {
+            return false;
+        }
+        tokio::fs::rename(&source, &target).await.is_ok()
     }
 
     pub async fn pin_path(&self, path: &str, pinned: bool) -> Result<(), EngineError> {
@@ -335,16 +518,19 @@ impl SyncEngine {
             .into_iter()
             .collect();
         for target in targets {
-            let current_state =
-                state_for_path_variant(&states, &target.path).unwrap_or(FileState::CloudOnly);
-            self.index
-                .set_state(target.id, current_state, pinned, None)
-                .await?;
+            if state_for_path_variant(&states, &target.path).is_some() {
+                self.index.set_pinned(target.id, pinned).await?;
+            } else {
+                self.index
+                    .set_state(target.id, FileState::CloudOnly, pinned, None)
+                    .await?;
+            }
         }
         Ok(())
     }
 
     pub async fn evict_path(&self, path: &str) -> Result<(), EngineError> {
+        let _structure = self.quiesce_paths(&[path]).await;
         self.index.delete_ops_for_path(path).await?;
         self.cancel_transfer(path);
         let item = self
@@ -451,6 +637,20 @@ impl SyncEngine {
         Ok(Some(PathDisplayState::CloudOnly))
     }
 
+    /// Whether the file exists in the cloud with some content and has no local
+    /// changes waiting for upload.
+    pub async fn is_unmodified_remote_file(&self, path: &str) -> Result<bool, EngineError> {
+        let Some(item) = self.index.get_item_by_path(path).await? else {
+            return Ok(false);
+        };
+        let dirty = self
+            .index
+            .get_state(item.id)
+            .await?
+            .is_some_and(|state| state.dirty);
+        Ok(!dirty && item.resource_id.is_some() && item.size.unwrap_or(0) > 0)
+    }
+
     pub async fn list_conflicts(&self) -> Result<Vec<ConflictRecord>, EngineError> {
         Ok(self.index.list_conflicts().await?)
     }
@@ -493,8 +693,20 @@ impl SyncEngine {
     }
 
     pub async fn run_once(&self) -> Result<bool, EngineError> {
-        let Some(op) = self.index.dequeue_op().await? else {
-            return Ok(false);
+        let (op, _running) = {
+            let _structure = self.structure_lock.lock().await;
+            let Some(op) = self.index.dequeue_op().await? else {
+                return Ok(false);
+            };
+            let mut paths = vec![op.path.clone()];
+            if let Some(payload) = move_payload(&op) {
+                paths = vec![payload.from, payload.path];
+            }
+            *self.current_op.lock().expect("current op mutex poisoned") = Some(CurrentOp {
+                is_move: op.kind == OperationKind::Move,
+                paths,
+            });
+            (op, CurrentOpGuard(self))
         };
         eprintln!("[yadiskd] op start: kind={:?} path={}", op.kind, op.path);
 
@@ -507,7 +719,7 @@ impl SyncEngine {
                 match self
                     .call_with_fresh_client(|client| {
                         let delete_path = delete_path.clone();
-                        async move { client.delete_resource(&delete_path, true).await }
+                        async move { client.delete_resource(&delete_path, false).await }
                     })
                     .await
                 {
@@ -523,10 +735,24 @@ impl SyncEngine {
                     }
                     Err(err) => return Err(err),
                 }
-                self.index.delete_item_by_path(&op.path).await?;
+                // The path may have been reused while the deletion was queued.
+                if let Some(item) = self.index.get_item_by_path(&op.path).await?
+                    && self
+                        .index
+                        .get_state(item.id)
+                        .await?
+                        .is_none_or(|state| state.state == FileState::Syncing && !state.dirty)
+                {
+                    self.index.delete_item_by_path(&op.path).await?;
+                }
                 Ok(())
             }
-            OperationKind::Move => self.execute_move_like_op(&op).await,
+            OperationKind::Move => {
+                if let Some(payload) = move_payload(&op).filter(|payload| payload.index_relocated) {
+                    return self.run_relocated_move(&op, &payload).await;
+                }
+                self.execute_move_like_op(&op).await
+            }
         };
 
         if let Err(err) = result {
@@ -592,7 +818,10 @@ impl SyncEngine {
                             last_success_at: None,
                             last_error_at: Some(now_unix()),
                             last_accessed: None,
-                            dirty: false,
+                            dirty: matches!(
+                                op.kind,
+                                OperationKind::Upload | OperationKind::Mkdir
+                            ),
                         },
                     )
                     .await;
@@ -606,5 +835,58 @@ impl SyncEngine {
 
         eprintln!("[yadiskd] op done: kind={:?} path={}", op.kind, op.path);
         Ok(true)
+    }
+
+    async fn run_relocated_move(
+        &self,
+        op: &Operation,
+        payload: &MovePayload,
+    ) -> Result<bool, EngineError> {
+        let Err(err) = self.execute_relocated_move(payload).await else {
+            self.structure_epoch.fetch_add(1, Ordering::SeqCst);
+            eprintln!(
+                "[yadiskd] op done: kind=Move from={} path={}",
+                payload.from, payload.path
+            );
+            return Ok(true);
+        };
+        let retry = match classify_move_failure(&err) {
+            MoveFailure::RetryUntilDone => true,
+            MoveFailure::RetryLimited => op.attempt.saturating_add(1) < MAX_RETRY_ATTEMPTS,
+            MoveFailure::Rejected => false,
+        };
+        if retry {
+            let delay = match &err {
+                EngineError::Api(api) => api.retry_after_secs(),
+                _ => None,
+            }
+            .unwrap_or_else(|| 1u64 << op.attempt.min(5));
+            self.index
+                .requeue_move(op, now_unix().saturating_add(delay.max(1) as i64))
+                .await?;
+            eprintln!(
+                "[yadiskd] op requeued: kind=Move from={} path={} err={err}",
+                payload.from, payload.path
+            );
+            return Ok(true);
+        }
+
+        // The server refused, so go back to the name it still uses, unless that
+        // path has been taken locally in the meantime.
+        let _structure = self.structure_lock.lock().await;
+        if self.index.get_item_by_path(&payload.from).await?.is_none()
+            && self.index.get_item_by_path(&payload.path).await?.is_some()
+        {
+            self.relocate_cache(&payload.path, &payload.from).await;
+            self.index
+                .relocate_tree(&payload.path, &payload.from)
+                .await?;
+        }
+        self.structure_epoch.fetch_add(1, Ordering::SeqCst);
+        eprintln!(
+            "[yadiskd] op failed: kind=Move from={} path={} err={err}",
+            payload.from, payload.path
+        );
+        Err(err)
     }
 }

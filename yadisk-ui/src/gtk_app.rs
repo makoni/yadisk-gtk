@@ -1417,68 +1417,6 @@ fn verify_nautilus_extension_loaded(pid: u32) -> Result<()> {
     anyhow::bail!("Nautilus restarted, but libyadisk_nautilus.so was not loaded");
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_process_status_state() {
-        assert_eq!(
-            parse_process_status_state("Name:\tnautilus\nState:\tZ (zombie)\nPid:\t42\n"),
-            Some('Z')
-        );
-        assert_eq!(
-            parse_process_status_state("Name:\tnautilus\nState:\tS (sleeping)\nPid:\t42\n"),
-            Some('S')
-        );
-        assert_eq!(
-            parse_process_status_state("Name:\tnautilus\nPid:\t42\n"),
-            None
-        );
-    }
-
-    #[test]
-    fn nautilus_pids_ignore_zombies() {
-        let temp = unique_test_dir();
-        write_fake_proc_entry(
-            &temp,
-            100,
-            "nautilus\n",
-            "Name:\tnautilus\nState:\tZ (zombie)\n",
-        );
-        write_fake_proc_entry(
-            &temp,
-            101,
-            "nautilus\n",
-            "Name:\tnautilus\nState:\tS (sleeping)\n",
-        );
-        write_fake_proc_entry(&temp, 102, "bash\n", "Name:\tbash\nState:\tS (sleeping)\n");
-
-        assert_eq!(nautilus_pids_in(&temp), BTreeSet::from([101]));
-        let _ = std::fs::remove_dir_all(&temp);
-    }
-
-    fn write_fake_proc_entry(root: &std::path::Path, pid: u32, comm: &str, status: &str) {
-        let dir = root.join(pid.to_string());
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("comm"), comm).unwrap();
-        std::fs::write(dir.join("status"), status).unwrap();
-    }
-
-    fn unique_test_dir() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "yadisk-ui-nautilus-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-}
-
 fn auth_env_missing_error(err: &str) -> bool {
     err.contains("YADISK_CLIENT_ID is missing")
         || err.contains("YADISK_CLIENT_SECRET is missing")
@@ -1921,5 +1859,67 @@ fn install_css() {
             &provider,
             gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_process_status_state() {
+        assert_eq!(
+            parse_process_status_state("Name:\tnautilus\nState:\tZ (zombie)\nPid:\t42\n"),
+            Some('Z')
+        );
+        assert_eq!(
+            parse_process_status_state("Name:\tnautilus\nState:\tS (sleeping)\nPid:\t42\n"),
+            Some('S')
+        );
+        assert_eq!(
+            parse_process_status_state("Name:\tnautilus\nPid:\t42\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn nautilus_pids_ignore_zombies() {
+        let temp = unique_test_dir();
+        write_fake_proc_entry(
+            &temp,
+            100,
+            "nautilus\n",
+            "Name:\tnautilus\nState:\tZ (zombie)\n",
+        );
+        write_fake_proc_entry(
+            &temp,
+            101,
+            "nautilus\n",
+            "Name:\tnautilus\nState:\tS (sleeping)\n",
+        );
+        write_fake_proc_entry(&temp, 102, "bash\n", "Name:\tbash\nState:\tS (sleeping)\n");
+
+        assert_eq!(nautilus_pids_in(&temp), BTreeSet::from([101]));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    fn write_fake_proc_entry(root: &std::path::Path, pid: u32, comm: &str, status: &str) {
+        let dir = root.join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("comm"), comm).unwrap();
+        std::fs::write(dir.join("status"), status).unwrap();
+    }
+
+    fn unique_test_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "yadisk-ui-nautilus-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

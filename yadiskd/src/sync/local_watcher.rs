@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
@@ -13,21 +15,152 @@ pub enum LocalEvent {
     Move { from: String, to: String },
 }
 
+/// How long an unpaired "renamed from" event waits for its "renamed to" half
+/// before it is treated as a move out of the sync root. inotify queues both
+/// halves back to back, so this only has to cover scheduling delays.
+const RENAME_PAIR_WINDOW: Duration = Duration::from_millis(50);
+
 pub fn start_notify_watcher(
     root: &Path,
 ) -> notify::Result<(RecommendedWatcher, mpsc::UnboundedReceiver<LocalEvent>)> {
     let (tx, rx) = mpsc::unbounded_channel();
     let root = root.to_path_buf();
-    let watch_root = root.clone();
+    let (raw_tx, raw_rx) = std::sync::mpsc::channel::<Event>();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res {
-            for local in map_event(&watch_root, event) {
-                let _ = tx.send(local);
-            }
+            let _ = raw_tx.send(event);
         }
     })?;
     watcher.watch(root.as_path(), RecursiveMode::Recursive)?;
+
+    // The thread ends once the watcher (and with it `raw_tx`) is dropped.
+    let mut renames = RenameCoalescer::new(root);
+    std::thread::Builder::new()
+        .name("yadiskd-watcher".into())
+        .spawn(move || {
+            loop {
+                let received = match renames.next_deadline() {
+                    Some(deadline) => {
+                        raw_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    }
+                    None => raw_rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                let local_events = match received {
+                    Ok(event) => renames.push(event, Instant::now()),
+                    Err(RecvTimeoutError::Timeout) => renames.flush_expired(Instant::now()),
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                for local in local_events {
+                    if tx.send(local).is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+        .map_err(notify::Error::io)?;
     Ok((watcher, rx))
+}
+
+struct PendingRename {
+    tracker: usize,
+    path: PathBuf,
+    deadline: Instant,
+}
+
+/// Turns the `From` / `To` / `Both` triple that inotify produces for one rename
+/// into a single event. Mapping each of them separately would report a rename as
+/// a deletion plus a new file, which destroys the remote copy.
+struct RenameCoalescer {
+    root: PathBuf,
+    pending: Vec<PendingRename>,
+}
+
+impl RenameCoalescer {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            pending: Vec::new(),
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.pending.iter().map(|rename| rename.deadline).min()
+    }
+
+    fn push(&mut self, event: Event, now: Instant) -> Vec<LocalEvent> {
+        use notify::event::{ModifyKind, RenameMode};
+
+        if let (EventKind::Modify(ModifyKind::Name(mode)), Some(tracker)) =
+            (event.kind, event.attrs.tracker())
+        {
+            match mode {
+                RenameMode::From if event.paths.len() == 1 => {
+                    let path = event.paths[0].clone();
+                    let out = self.flush_overlapping(std::slice::from_ref(&path));
+                    self.pending.push(PendingRename {
+                        tracker,
+                        path,
+                        deadline: now + RENAME_PAIR_WINDOW,
+                    });
+                    return out;
+                }
+                RenameMode::To if event.paths.len() == 1 => {
+                    let source = self
+                        .pending
+                        .iter()
+                        .position(|rename| rename.tracker == tracker)
+                        .map(|idx| self.pending.remove(idx).path);
+                    let mut paths = event.paths.clone();
+                    if let Some(source) = source {
+                        paths.insert(0, source);
+                    }
+                    let mut out = self.flush_overlapping(&paths);
+                    let mapped = if paths.len() == 2 {
+                        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                            .add_path(paths[0].clone())
+                            .add_path(paths[1].clone())
+                    } else {
+                        event
+                    };
+                    out.extend(map_event(&self.root, mapped));
+                    return out;
+                }
+                // Repeats the `From` and `To` events handled above.
+                RenameMode::Both => return Vec::new(),
+                _ => {}
+            }
+        }
+
+        let mut out = self.flush_overlapping(&event.paths);
+        out.extend(map_event(&self.root, event));
+        out
+    }
+
+    fn flush_expired(&mut self, now: Instant) -> Vec<LocalEvent> {
+        self.flush_where(|rename| rename.deadline <= now)
+    }
+
+    /// Keeps events for the same path in order: a file recreated right after it
+    /// was moved away must not be deleted by the late `From`.
+    fn flush_overlapping(&mut self, paths: &[PathBuf]) -> Vec<LocalEvent> {
+        self.flush_where(|rename| {
+            paths
+                .iter()
+                .any(|path| path.starts_with(&rename.path) || rename.path.starts_with(path))
+        })
+    }
+
+    fn flush_where(&mut self, matches: impl Fn(&PendingRename) -> bool) -> Vec<LocalEvent> {
+        let (flushed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|rename| matches(rename));
+        self.pending = kept;
+        flushed
+            .into_iter()
+            .filter_map(|rename| to_remote_path(&self.root, &rename.path))
+            .map(|path| LocalEvent::Delete { path })
+            .collect()
+    }
 }
 
 fn map_event(root: &Path, event: Event) -> Vec<LocalEvent> {
