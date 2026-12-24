@@ -755,6 +755,8 @@ fn error_contains_enosys(err: &anyhow::Error) -> bool {
 struct SyncRootIdentity {
     dev: u64,
     ino: u64,
+    /// File systems such as ext4 may give a recreated folder the same inode.
+    created: Option<std::time::SystemTime>,
 }
 
 async fn is_sync_root_available(sync_root: &Path) -> bool {
@@ -772,6 +774,7 @@ async fn sync_root_identity(sync_root: &Path) -> Option<SyncRootIdentity> {
     Some(SyncRootIdentity {
         dev: meta.dev(),
         ino: meta.ino(),
+        created: meta.created().ok(),
     })
 }
 
