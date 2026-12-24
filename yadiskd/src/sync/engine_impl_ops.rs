@@ -388,25 +388,69 @@ impl SyncEngine {
             .await?)
     }
 
-    async fn execute_mkdir(&self, path: &str) -> Result<(), EngineError> {
-        let resource = self
-            .call_with_fresh_client(|client| async move { client.create_folder(path).await })
-            .await?;
-        let item = self
-            .index
-            .upsert_item(&ItemInput {
-                path: resource.path.clone(),
-                parent_path: parent_path(&resource.path),
-                name: resource.name.clone(),
-                item_type: ItemType::Dir,
-                size: resource.size.map(|v| v as i64),
-                modified: parse_modified(resource.modified.as_deref())?,
-                hash: resource.md5.clone(),
-                resource_id: resource.resource_id.clone(),
-                last_synced_hash: resource.md5.clone(),
-                last_synced_modified: parse_modified(resource.modified.as_deref())?,
+    async fn execute_delete(&self, path: &str) -> Result<(), EngineError> {
+        let deleted = self
+            .call_with_fresh_client(|client| async move {
+                client.delete_resource(path, false).await
             })
-            .await?;
+            .await;
+        match deleted {
+            Ok(Some(link)) => self.wait_for_operation(link.href.as_str()).await?,
+            Ok(None) => {}
+            // Already deleted on the server.
+            Err(err) if is_not_found(&err) => {}
+            Err(err) => return Err(err),
+        }
+        // A listing fetched before the deletion still contains the path.
+        self.structure_epoch.fetch_add(1, Ordering::SeqCst);
+        // The path may have been reused while the deletion was queued.
+        if let Some(item) = self.index.get_item_by_path(path).await?
+            && self
+                .index
+                .get_state(item.id)
+                .await?
+                .is_none_or(|state| state.state == FileState::Syncing && !state.dirty)
+        {
+            self.index.delete_item_by_path(path).await?;
+        }
+        Ok(())
+    }
+
+    async fn execute_mkdir(&self, path: &str) -> Result<(), EngineError> {
+        let created = self
+            .call_with_fresh_client(|client| async move { client.create_folder(path).await })
+            .await;
+        if let Err(err) = created {
+            // The server answers 409 both when the folder exists already and
+            // when its parent does not exist yet.
+            let exists = has_api_status(&err, reqwest::StatusCode::CONFLICT)
+                && self
+                    .call_with_fresh_client(|client| async move { client.get_resource(path).await })
+                    .await
+                    .is_ok_and(|resource| resource.resource_type == ResourceType::Dir);
+            if !exists {
+                return Err(err);
+            }
+        }
+        let item = match self.index.get_item_by_path(path).await? {
+            Some(item) => item,
+            None => {
+                self.index
+                    .upsert_item(&ItemInput {
+                        path: path.to_string(),
+                        parent_path: parent_path(path),
+                        name: path.split('/').next_back().unwrap_or(path).to_string(),
+                        item_type: ItemType::Dir,
+                        size: None,
+                        modified: None,
+                        hash: None,
+                        resource_id: None,
+                        last_synced_hash: None,
+                        last_synced_modified: None,
+                    })
+                    .await?
+            }
+        };
         self.index
             .set_state_with_meta(
                 item.id,

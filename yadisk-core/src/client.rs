@@ -98,7 +98,8 @@ impl YadiskClient {
         Self::handle_response(response).await
     }
 
-    pub async fn create_folder(&self, path: &str) -> Result<Resource, YadiskError> {
+    /// Creates a folder and returns the link to its metadata.
+    pub async fn create_folder(&self, path: &str) -> Result<TransferLink, YadiskError> {
         let mut url = self.endpoint("/v1/disk/resources")?;
         url.query_pairs_mut().append_pair("path", path);
         let response = self

@@ -206,9 +206,25 @@ async fn handle_local_event(
                 seen_uploads.insert(to.clone(), fp);
             }
         }
-        LocalEvent::Mkdir { .. } => {}
+        LocalEvent::Mkdir { path } => {
+            // The daemon itself creates local folders for remote ones.
+            if engine.is_known_remote_dir(path).await.unwrap_or(false) {
+                return;
+            }
+        }
     }
     eprintln!("[yadiskd] local event: {:?}", event);
+    if let LocalEvent::Upload { path } = &event {
+        // A running transfer must not read or replace a half-copied cache file.
+        let _paused = engine.quiesce_paths(&[path]).await;
+        if let Err(err) = mirror_local_event_to_cache(sync_root, cache_root, &event).await {
+            eprintln!("[yadiskd] local cache mirror error: {err}");
+        }
+        if let Err(err) = engine.enqueue_upload(path).await {
+            eprintln!("[yadiskd] local ingest error: {err}");
+        }
+        return;
+    }
     if let Err(err) = mirror_local_event_to_cache(sync_root, cache_root, &event).await {
         eprintln!("[yadiskd] local cache mirror error: {err}");
     }
@@ -592,12 +608,10 @@ async fn collect_materialized_local_paths(
 }
 
 #[cfg(test)]
-static TEST_TRASH_DIR: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
-    std::sync::OnceLock::new();
-
-#[cfg(test)]
-fn test_trash_dir() -> &'static std::sync::Mutex<Option<PathBuf>> {
-    TEST_TRASH_DIR.get_or_init(|| std::sync::Mutex::new(None))
+thread_local! {
+    /// Every test runs on its own thread, so parallel tests do not share it.
+    static TEST_TRASH_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -605,20 +619,14 @@ struct TestTrashDirGuard;
 
 #[cfg(test)]
 fn install_test_trash_dir(path: PathBuf) -> TestTrashDirGuard {
-    let mut guard = test_trash_dir()
-        .lock()
-        .expect("test trash dir mutex should be available");
-    *guard = Some(path);
+    TEST_TRASH_DIR.set(Some(path));
     TestTrashDirGuard
 }
 
 #[cfg(test)]
 impl Drop for TestTrashDirGuard {
     fn drop(&mut self) {
-        let mut guard = test_trash_dir()
-            .lock()
-            .expect("test trash dir mutex should be available");
-        *guard = None;
+        TEST_TRASH_DIR.set(None);
     }
 }
 
@@ -657,12 +665,7 @@ fn unique_trash_target(trash_dir: &Path, original_path: &Path) -> PathBuf {
 
 async fn move_materialized_path_to_trash(path: &Path) -> anyhow::Result<()> {
     #[cfg(test)]
-    let test_trash_dir = {
-        test_trash_dir()
-            .lock()
-            .expect("test trash dir mutex should be available")
-            .clone()
-    };
+    let test_trash_dir = TEST_TRASH_DIR.with_borrow(Clone::clone);
     #[cfg(test)]
     if let Some(trash_dir) = test_trash_dir {
         tokio::fs::create_dir_all(&trash_dir).await?;

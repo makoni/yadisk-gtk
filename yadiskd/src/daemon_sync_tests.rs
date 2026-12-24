@@ -21,9 +21,10 @@ struct RemoteState {
     entries: BTreeMap<String, RemoteEntry>,
     trash: Vec<String>,
     next_id: u32,
-    /// Status returned for any request whose path contains the key.
+    /// Status returned for any request whose "METHOD route" contains the key.
     failures: HashMap<&'static str, u16>,
     log: Vec<String>,
+    delay: Duration,
 }
 
 impl RemoteState {
@@ -41,6 +42,11 @@ impl RemoteState {
             .filter(|p| *p == path || p.starts_with(&format!("{path}/")))
             .cloned()
             .collect()
+    }
+
+    fn has_parent(&self, path: &str) -> bool {
+        let parent = path.rsplit_once('/').unwrap().0;
+        parent == "disk:" || self.entries.contains_key(parent)
     }
 
     fn describe(&self, path: &str) -> serde_json::Value {
@@ -62,6 +68,13 @@ struct FakeDisk(Arc<Mutex<RemoteState>>);
 
 impl Respond for FakeDisk {
     fn respond(&self, request: &Request) -> ResponseTemplate {
+        let delay = self.0.lock().unwrap().delay;
+        self.answer(request).set_delay(delay)
+    }
+}
+
+impl FakeDisk {
+    fn answer(&self, request: &Request) -> ResponseTemplate {
         let mut disk = self.0.lock().unwrap();
         let query: HashMap<String, String> = request.url.query_pairs().into_owned().collect();
         let path = query.get("path").cloned().unwrap_or_default();
@@ -70,7 +83,7 @@ impl Respond for FakeDisk {
         if let Some(status) = disk
             .failures
             .iter()
-            .find(|(key, _)| route.contains(*key))
+            .find(|(key, _)| format!("{} {route}", request.method).contains(*key))
             .map(|(_, status)| *status)
         {
             return ResponseTemplate::new(status);
@@ -104,9 +117,17 @@ impl Respond for FakeDisk {
                 }
                 ResponseTemplate::new(204)
             }
+            ("PUT", "/v1/disk/resources")
+                if disk.entries.contains_key(&path) || !disk.has_parent(&path) =>
+            {
+                ResponseTemplate::new(409)
+            }
             ("PUT", "/v1/disk/resources") => {
                 disk.put(&path, None);
                 ResponseTemplate::new(201).set_body_json(link(origin))
+            }
+            ("GET", "/v1/disk/resources/upload") if !disk.has_parent(&path) => {
+                ResponseTemplate::new(409)
             }
             ("GET", "/v1/disk/resources/upload" | "/v1/disk/resources/download") => {
                 let mut href = url::Url::parse(&format!("{origin}/content")).unwrap();
@@ -159,9 +180,6 @@ struct Harness {
         mpsc::UnboundedReceiver<LocalEvent>,
     )>,
 }
-
-/// The test trash location is global, so these tests take turns.
-static SERIAL: AsyncMutex<()> = AsyncMutex::const_new(());
 
 impl Harness {
     /// Starts from a disk whose listing is already indexed and materialized.
@@ -307,7 +325,6 @@ fn dir(path: &str) -> (String, Option<Vec<u8>>) {
 
 #[tokio::test]
 async fn renaming_cloud_only_file_moves_it_remotely() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
     h.rename("a.txt", "b.txt");
     h.settle().await;
@@ -318,7 +335,6 @@ async fn renaming_cloud_only_file_moves_it_remotely() {
 
 #[tokio::test]
 async fn renaming_folder_keeps_cloud_only_content() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[
         ("disk:/Docs", None),
         ("disk:/Docs/Sub", None),
@@ -343,7 +359,6 @@ async fn renaming_folder_keeps_cloud_only_content() {
 
 #[tokio::test]
 async fn rename_survives_poll_and_materialize_before_it_reaches_the_server() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
     h.rename("a.txt", "b.txt");
     // The daemon may look at the folder before it receives the event.
@@ -361,7 +376,6 @@ async fn rename_survives_poll_and_materialize_before_it_reaches_the_server() {
 
 #[tokio::test]
 async fn chained_and_swapped_renames_reach_the_server_in_order() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[("disk:/a.txt", Some(b"A")), ("disk:/b.txt", Some(b"B"))]).await;
     h.rename("a.txt", "tmp.txt");
     h.rename("b.txt", "a.txt");
@@ -375,7 +389,6 @@ async fn chained_and_swapped_renames_reach_the_server_in_order() {
 
 #[tokio::test]
 async fn server_error_delays_rename_without_losing_it() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
     h.fail("/move", Some(503));
     h.rename("a.txt", "b.txt");
@@ -391,7 +404,6 @@ async fn server_error_delays_rename_without_losing_it() {
 
 #[tokio::test]
 async fn rejected_rename_restores_the_old_name_with_content() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
     h.download("disk:/a.txt").await;
     h.fail("/move", Some(403));
@@ -406,7 +418,6 @@ async fn rejected_rename_restores_the_old_name_with_content() {
 
 #[tokio::test]
 async fn new_file_renamed_before_upload_is_uploaded_once() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[]).await;
     std::fs::write(h.local("draft.txt"), b"text").unwrap();
     h.events().await;
@@ -418,7 +429,6 @@ async fn new_file_renamed_before_upload_is_uploaded_once() {
 
 #[tokio::test]
 async fn saving_through_temporary_file_updates_the_target() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[("disk:/a.txt", Some(b"old"))]).await;
     h.download("disk:/a.txt").await;
     std::fs::write(h.local("a.txt.new"), b"new").unwrap();
@@ -430,7 +440,6 @@ async fn saving_through_temporary_file_updates_the_target() {
 
 #[tokio::test]
 async fn saving_with_backup_rename_keeps_the_new_content() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[("disk:/a.txt", Some(b"old"))]).await;
     h.download("disk:/a.txt").await;
     h.rename("a.txt", "a.txt~");
@@ -442,7 +451,6 @@ async fn saving_with_backup_rename_keeps_the_new_content() {
 
 #[tokio::test]
 async fn moving_file_out_of_the_folder_puts_it_in_the_remote_trash() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
     let outside = tempfile::tempdir().unwrap();
     std::fs::rename(h.local("a.txt"), outside.path().join("a.txt")).unwrap();
@@ -454,7 +462,6 @@ async fn moving_file_out_of_the_folder_puts_it_in_the_remote_trash() {
 
 #[tokio::test]
 async fn remote_rename_keeps_cached_content() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
     h.download("disk:/a.txt").await;
     {
@@ -471,7 +478,6 @@ async fn remote_rename_keeps_cached_content() {
 
 #[tokio::test]
 async fn placeholder_of_failed_download_does_not_replace_remote_file() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
     h.fail("/download", Some(500));
     h.engine.enqueue_download("disk:/a.txt").await.unwrap();
@@ -511,19 +517,16 @@ async fn assert_new_file_survives_failed_upload(status: u16) {
 
 #[tokio::test]
 async fn new_file_survives_temporary_upload_failure() {
-    let _serial = SERIAL.lock().await;
     assert_new_file_survives_failed_upload(503).await;
 }
 
 #[tokio::test]
 async fn new_file_survives_permanent_upload_failure() {
-    let _serial = SERIAL.lock().await;
     assert_new_file_survives_failed_upload(507).await;
 }
 
 #[tokio::test]
 async fn edited_file_deleted_remotely_is_not_trashed_before_upload() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[("disk:/a.txt", Some(b"old"))]).await;
     h.download("disk:/a.txt").await;
     std::fs::write(h.local("a.txt"), b"edited").unwrap();
@@ -540,7 +543,6 @@ async fn edited_file_deleted_remotely_is_not_trashed_before_upload() {
 
 #[tokio::test]
 async fn unchanged_file_deleted_remotely_is_still_removed_locally() {
-    let _serial = SERIAL.lock().await;
     let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
     h.download("disk:/a.txt").await;
     h.disk.0.lock().unwrap().entries.clear();
@@ -551,7 +553,6 @@ async fn unchanged_file_deleted_remotely_is_still_removed_locally() {
 
 #[tokio::test]
 async fn relocate_tree_moves_queued_work_and_leaves_similar_paths() {
-    let _serial = SERIAL.lock().await;
     let h = Harness::start(&[]).await;
     for path in ["disk:/Docs/a", "disk:/docs/b", "disk:/Docs_/c"] {
         h.index
@@ -581,4 +582,145 @@ async fn relocate_tree_moves_queued_work_and_leaves_similar_paths() {
         paths.push(op.path);
     }
     assert_eq!(paths, ["disk:/New/a", "disk:/docs/b", "disk:/Docs_/c"]);
+}
+
+#[tokio::test]
+async fn work_queued_offline_is_done_when_the_network_returns() {
+    let mut h = Harness::start(&[("disk:/old.txt", Some(b"old"))]).await;
+    // Nothing listens on this port.
+    let offline = SyncEngine::new(
+        YadiskClient::with_base_url("http://127.0.0.1:9", "token").unwrap(),
+        h.index.clone(),
+        h.cache.path().to_path_buf(),
+    );
+    std::fs::write(h.local("new.txt"), b"new").unwrap();
+    std::fs::create_dir(h.local("Docs")).unwrap();
+    std::fs::remove_file(h.local("old.txt")).unwrap();
+    h.events().await;
+    for _ in 0..7 {
+        while offline.run_once().await.unwrap() {}
+        sqlx::query("UPDATE ops_queue SET retry_at = NULL")
+            .execute(h.index.pool())
+            .await
+            .unwrap();
+    }
+    h.settle().await;
+    assert_eq!(
+        h.remote(),
+        [dir("disk:/Docs"), file("disk:/new.txt", b"new")]
+    );
+    assert_eq!(h.remote_trash(), ["disk:/old.txt"]);
+}
+
+#[tokio::test]
+async fn failed_delete_is_retried_and_does_not_remove_a_recreated_file() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"old"))]).await;
+    h.fail("DELETE", Some(503));
+    std::fs::remove_file(h.local("a.txt")).unwrap();
+    h.settle().await;
+    assert!(!h.local("a.txt").exists(), "a file being deleted came back");
+
+    std::fs::write(h.local("a.txt"), b"new").unwrap();
+    h.settle().await;
+    h.fail("DELETE", None);
+    h.engine.retry_delayed_now().await.unwrap();
+    h.settle().await;
+    assert_eq!(h.remote_trash(), ["disk:/a.txt"]);
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"new")]);
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn created_folder_is_synced_and_remote_folders_are_not_created_again() {
+    let mut h = Harness::start(&[]).await;
+    h.disk.0.lock().unwrap().put("disk:/Remote", None);
+    std::fs::create_dir(h.local("Local")).unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), [dir("disk:/Local"), dir("disk:/Remote")]);
+    assert!(h.local("Remote").is_dir());
+    for path in ["disk:/Local", "disk:/Remote"] {
+        let state = h.engine.state_for_path(path).await.unwrap().unwrap();
+        assert_ne!(state, crate::sync::engine::PathDisplayState::Error);
+    }
+    let log = h.disk.0.lock().unwrap().log.clone();
+    assert!(!log.contains(&"PUT /v1/disk/resources disk:/Remote".to_string()));
+
+    // Creating a folder that exists on the server is not an error either.
+    h.engine.enqueue_mkdir("disk:/Remote").await.unwrap();
+    assert!(h.engine.run_once().await.unwrap());
+    assert!(!h.engine.has_active_or_queued_work().await.unwrap());
+}
+
+#[tokio::test]
+async fn interrupted_operation_runs_again_after_restart() {
+    let mut h = Harness::start(&[]).await;
+    std::fs::write(h.local("a.txt"), b"text").unwrap();
+    h.events().await;
+    // The process dies while the operation is running.
+    assert!(h.index.dequeue_op().await.unwrap().is_some());
+    h.work().await;
+    assert!(h.remote().is_empty());
+
+    h.engine.recover_after_restart().await.unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"text")]);
+}
+
+#[tokio::test]
+async fn upload_cancelled_by_shutdown_is_resumed() {
+    let mut h = Harness::start(&[]).await;
+    std::fs::write(h.local("a.txt"), b"text").unwrap();
+    h.events().await;
+    h.index.delete_ops_for_path("disk:/a.txt").await.unwrap();
+    h.engine.recover_after_restart().await.unwrap();
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"text")]);
+}
+
+#[tokio::test]
+async fn independent_operations_run_in_parallel_and_related_ones_do_not() {
+    let h = Harness::start(&[
+        ("disk:/Docs", None),
+        ("disk:/Docs/a.txt", Some(b"A")),
+        ("disk:/b.txt", Some(b"B")),
+    ])
+    .await;
+    h.disk.0.lock().unwrap().delay = Duration::from_millis(150);
+    h.engine.enqueue_download("disk:/Docs/a.txt").await.unwrap();
+    h.engine.enqueue_download("disk:/b.txt").await.unwrap();
+    h.engine.enqueue_mkdir("disk:/Docs").await.unwrap();
+    // The folder goes first, its file has to wait, the other file does not.
+    let (first, second, third) = tokio::join!(
+        h.engine.run_once(),
+        h.engine.run_once(),
+        h.engine.run_once()
+    );
+    assert_eq!(
+        (first.unwrap(), second.unwrap(), third.unwrap()),
+        (true, true, false)
+    );
+    let cached = |path: &str| h.cache.path().join(path).exists();
+    assert!(cached("disk:/b.txt") && !cached("disk:/Docs/a.txt"));
+    assert!(h.engine.run_once().await.unwrap());
+    assert!(cached("disk:/Docs/a.txt"));
+}
+
+#[tokio::test]
+async fn local_event_during_a_rejected_rename_does_not_block() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"cloud"))]).await;
+    h.disk.0.lock().unwrap().delay = Duration::from_millis(100);
+    h.fail("/move", Some(403));
+    h.rename("a.txt", "b.txt");
+    h.events().await;
+    let both = async {
+        tokio::join!(h.engine.run_once(), async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            h.engine.enqueue_delete("disk:/b.txt").await
+        })
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(5), both).await;
+    assert!(
+        finished.is_ok(),
+        "the rename and the local event block each other"
+    );
 }

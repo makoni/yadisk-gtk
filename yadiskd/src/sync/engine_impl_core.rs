@@ -306,36 +306,132 @@ impl SyncEngine {
         self.enqueue_delete_locked(path).await
     }
 
-    /// Stops the worker from touching `paths`: cancels related transfers and
-    /// waits for a related running operation. No new operation starts while the
+    /// Stops workers from touching `paths`: cancels related transfers and waits
+    /// for related running operations. No new operation starts while the
     /// returned guard is alive.
-    async fn quiesce_paths(&self, paths: &[&str]) -> AsyncMutexGuard<'_, ()> {
-        let guard = self.structure_lock.lock().await;
-        while self.is_op_running_for(paths) {
+    pub(crate) async fn quiesce_paths(&self, paths: &[&str]) -> AsyncMutexGuard<'_, ()> {
+        loop {
+            let guard = self.structure_lock.lock().await;
+            if !self.is_op_running_for(paths) {
+                return guard;
+            }
             self.cancel_transfers_overlapping(paths);
+            // A running operation may need the lock to finish.
+            drop(guard);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        guard
     }
 
     fn is_op_running_for(&self, paths: &[&str]) -> bool {
-        self.current_op
+        self.running_ops
             .lock()
-            .expect("current op mutex poisoned")
-            .as_ref()
-            .is_some_and(|op| {
-                op.paths
-                    .iter()
-                    .any(|running| paths.iter().any(|path| paths_overlap(running, path)))
-            })
+            .expect("running ops mutex poisoned")
+            .iter()
+            .flat_map(|op| &op.paths)
+            .any(|running| paths.iter().any(|path| paths_overlap(running, path)))
     }
 
     fn is_move_running(&self) -> bool {
-        self.current_op
+        self.running_ops
             .lock()
-            .expect("current op mutex poisoned")
-            .as_ref()
-            .is_some_and(|op| op.is_move)
+            .expect("running ops mutex poisoned")
+            .iter()
+            .any(|op| op.is_move)
+    }
+
+    /// Takes the next operation that does not interfere with the running ones.
+    /// Must be called under `structure_lock`.
+    async fn start_next_op(&self) -> Result<Option<(Operation, RunningOpGuard<'_>)>, EngineError> {
+        if self.is_move_running() {
+            return Ok(None);
+        }
+        let running: Vec<String> = self
+            .running_ops
+            .lock()
+            .expect("running ops mutex poisoned")
+            .iter()
+            .flat_map(|op| op.paths.clone())
+            .collect();
+        let delayed_deletes = self.index.list_delayed_deletes().await?;
+        // Later operations use the paths left by a move, so nothing may overtake it.
+        let mut move_waits = false;
+        let op = self
+            .index
+            .dequeue_op_where(|op| {
+                if move_waits {
+                    return false;
+                }
+                let overlaps = |others: &[String], path: &str| {
+                    others.iter().any(|other| paths_overlap(other, path))
+                };
+                if op.kind == OperationKind::Move {
+                    let waits_for_delete = move_payload(op).is_some_and(|payload| {
+                        overlaps(&delayed_deletes, &payload.from)
+                            || overlaps(&delayed_deletes, &payload.path)
+                    });
+                    move_waits = !running.is_empty() || waits_for_delete;
+                    return !move_waits;
+                }
+                !overlaps(&running, &op.path)
+                    && (op.kind == OperationKind::Delete || !overlaps(&delayed_deletes, &op.path))
+            })
+            .await?;
+        let Some(op) = op else {
+            return Ok(None);
+        };
+        let mut paths = vec![op.path.clone()];
+        if let Some(payload) = move_payload(&op) {
+            paths = vec![payload.from, payload.path];
+        }
+        let id = self.next_running_id.fetch_add(1, Ordering::Relaxed);
+        self.running_ops
+            .lock()
+            .expect("running ops mutex poisoned")
+            .push(RunningOp {
+                id,
+                is_move: op.kind == OperationKind::Move,
+                paths,
+            });
+        Ok(Some((op, RunningOpGuard { engine: self, id })))
+    }
+
+    /// Prepares the queue left by the previous run. Must be called before the
+    /// first operation starts.
+    pub async fn recover_after_restart(&self) -> Result<(), EngineError> {
+        let interrupted = self.index.reset_interrupted_ops().await?;
+        if interrupted > 0 {
+            eprintln!("[yadiskd] resuming {interrupted} interrupted operations");
+        }
+        self.requeue_orphaned_work().await
+    }
+
+    /// Queues work again for paths that were left unfinished without any queued
+    /// operation, for example when a transfer was cancelled during shutdown.
+    pub async fn requeue_orphaned_work(&self) -> Result<(), EngineError> {
+        let _structure = self.structure_lock.lock().await;
+        for path in self.index.list_orphaned_paths().await? {
+            let Some(item) = self.index.get_item_by_path(&path).await? else {
+                continue;
+            };
+            let Some(state) = self.index.get_state(item.id).await? else {
+                continue;
+            };
+            if !state.dirty {
+                self.index
+                    .set_state(item.id, FileState::CloudOnly, state.pinned, None)
+                    .await?;
+            } else if item.item_type == ItemType::Dir {
+                self.enqueue_mkdir(&path).await?;
+            } else if tokio::fs::try_exists(cache_path_for(&self.cache_root, &path)?).await? {
+                self.enqueue_upload(&path).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs delayed operations without waiting for their next attempt.
+    pub async fn retry_delayed_now(&self) -> Result<(), EngineError> {
+        Ok(self.index.clear_retry_delays().await?)
     }
 
     fn cancel_transfers_overlapping(&self, paths: &[&str]) {
@@ -397,7 +493,10 @@ impl SyncEngine {
 
     pub async fn ingest_local_event(&self, event: LocalEvent) -> Result<i64, EngineError> {
         match event {
-            LocalEvent::Upload { path } => self.enqueue_upload(&path).await,
+            LocalEvent::Upload { path } => {
+                let _structure = self.quiesce_paths(&[&path]).await;
+                self.enqueue_upload(&path).await
+            }
             LocalEvent::Mkdir { path } => self.enqueue_mkdir(&path).await,
             LocalEvent::Delete { path } => self.enqueue_delete(&path).await,
             LocalEvent::Move { from, to } => self.ingest_local_move(&from, &to).await,
@@ -651,6 +750,22 @@ impl SyncEngine {
         Ok(!dirty && item.resource_id.is_some() && item.size.unwrap_or(0) > 0)
     }
 
+    /// Whether the folder exists in the cloud and is not about to be deleted.
+    pub async fn is_known_remote_dir(&self, path: &str) -> Result<bool, EngineError> {
+        let Some(item) = self.index.get_item_by_path(path).await? else {
+            return Ok(false);
+        };
+        let dirty = self
+            .index
+            .get_state(item.id)
+            .await?
+            .is_some_and(|state| state.dirty);
+        Ok(item.item_type == ItemType::Dir
+            && item.resource_id.is_some()
+            && !dirty
+            && !self.index.has_op(OperationKind::Delete, path).await?)
+    }
+
     pub async fn list_conflicts(&self) -> Result<Vec<ConflictRecord>, EngineError> {
         Ok(self.index.list_conflicts().await?)
     }
@@ -695,18 +810,10 @@ impl SyncEngine {
     pub async fn run_once(&self) -> Result<bool, EngineError> {
         let (op, _running) = {
             let _structure = self.structure_lock.lock().await;
-            let Some(op) = self.index.dequeue_op().await? else {
+            let Some(started) = self.start_next_op().await? else {
                 return Ok(false);
             };
-            let mut paths = vec![op.path.clone()];
-            if let Some(payload) = move_payload(&op) {
-                paths = vec![payload.from, payload.path];
-            }
-            *self.current_op.lock().expect("current op mutex poisoned") = Some(CurrentOp {
-                is_move: op.kind == OperationKind::Move,
-                paths,
-            });
-            (op, CurrentOpGuard(self))
+            started
         };
         eprintln!("[yadiskd] op start: kind={:?} path={}", op.kind, op.path);
 
@@ -714,39 +821,7 @@ impl SyncEngine {
             OperationKind::Download => self.execute_download(&op.path).await,
             OperationKind::Upload => self.execute_upload(&op.path).await,
             OperationKind::Mkdir => self.execute_mkdir(&op.path).await,
-            OperationKind::Delete => {
-                let delete_path = op.path.clone();
-                match self
-                    .call_with_fresh_client(|client| {
-                        let delete_path = delete_path.clone();
-                        async move { client.delete_resource(&delete_path, false).await }
-                    })
-                    .await
-                {
-                    Ok(link) => {
-                        if let Some(link) = link {
-                            self.wait_for_operation(link.href.as_str()).await?;
-                        }
-                    }
-                    Err(EngineError::Api(yadisk_core::YadiskError::Api { status, .. }))
-                        if status == reqwest::StatusCode::NOT_FOUND =>
-                    {
-                        // Resource already deleted on remote — treat as success
-                    }
-                    Err(err) => return Err(err),
-                }
-                // The path may have been reused while the deletion was queued.
-                if let Some(item) = self.index.get_item_by_path(&op.path).await?
-                    && self
-                        .index
-                        .get_state(item.id)
-                        .await?
-                        .is_none_or(|state| state.state == FileState::Syncing && !state.dirty)
-                {
-                    self.index.delete_item_by_path(&op.path).await?;
-                }
-                Ok(())
-            }
+            OperationKind::Delete => self.execute_delete(&op.path).await,
             OperationKind::Move => {
                 if let Some(payload) = move_payload(&op).filter(|payload| payload.index_relocated) {
                     return self.run_relocated_move(&op, &payload).await;
@@ -756,35 +831,21 @@ impl SyncEngine {
         };
 
         if let Err(err) = result {
-            if is_transient_error(&err) {
-                if op.attempt.saturating_add(1) >= MAX_RETRY_ATTEMPTS {
-                    eprintln!(
-                        "[yadiskd] op failed permanently after retries: kind={:?} path={} err={}",
-                        op.kind, op.path, err
-                    );
-                    return Err(err);
-                }
-                let retry_after = match &err {
-                    EngineError::Api(api) => api
-                        .retry_after_secs()
-                        .map(|seconds| now_unix().saturating_add(seconds as i64)),
-                    _ => None,
-                }
-                .unwrap_or_else(|| {
-                    now_unix().saturating_add(self.backoff.delay(op.attempt + 1).as_secs() as i64)
-                });
+            if let Some(retry_at) = next_retry_at(&err, op.attempt) {
                 self.index
-                    .requeue_op(&op, retry_after, Some(&err.to_string()))
+                    .requeue_op(&op, retry_at, Some(&err.to_string()))
                     .await?;
                 eprintln!(
-                    "[yadiskd] op requeued: kind={:?} path={} attempt={} retry_at={}",
+                    "[yadiskd] op requeued: kind={:?} path={} attempt={} retry_at={} err={}",
                     op.kind,
                     op.path,
                     op.attempt.saturating_add(1),
-                    retry_after
+                    retry_at,
+                    err
                 );
                 return Ok(true);
             }
+            self.index.complete_op(&op).await?;
             if let Ok(Some(item)) = self.index.get_item_by_path(&op.path).await {
                 let should_refresh_disk_info = matches!(
                     &err,
@@ -798,14 +859,9 @@ impl SyncEngine {
                 if should_refresh_disk_info {
                     self.refresh_disk_info_cache();
                 }
-                let pinned = self
-                    .index
-                    .get_state(item.id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|state| state.pinned)
-                    .unwrap_or(true);
+                let previous = self.index.get_state(item.id).await.ok().flatten();
+                let pinned = previous.as_ref().is_none_or(|state| state.pinned);
+                let was_dirty = previous.is_some_and(|state| state.dirty);
                 let _ = self
                     .index
                     .set_state_with_meta(
@@ -818,10 +874,11 @@ impl SyncEngine {
                             last_success_at: None,
                             last_error_at: Some(now_unix()),
                             last_accessed: None,
-                            dirty: matches!(
-                                op.kind,
-                                OperationKind::Upload | OperationKind::Mkdir
-                            ),
+                            dirty: was_dirty
+                                || matches!(
+                                    op.kind,
+                                    OperationKind::Upload | OperationKind::Mkdir
+                                ),
                         },
                     )
                     .await;
@@ -833,6 +890,7 @@ impl SyncEngine {
             return Err(err);
         }
 
+        self.index.complete_op(&op).await?;
         eprintln!("[yadiskd] op done: kind={:?} path={}", op.kind, op.path);
         Ok(true)
     }
@@ -843,6 +901,7 @@ impl SyncEngine {
         payload: &MovePayload,
     ) -> Result<bool, EngineError> {
         let Err(err) = self.execute_relocated_move(payload).await else {
+            self.index.complete_op(op).await?;
             self.structure_epoch.fetch_add(1, Ordering::SeqCst);
             eprintln!(
                 "[yadiskd] op done: kind=Move from={} path={}",
@@ -850,20 +909,8 @@ impl SyncEngine {
             );
             return Ok(true);
         };
-        let retry = match classify_move_failure(&err) {
-            MoveFailure::RetryUntilDone => true,
-            MoveFailure::RetryLimited => op.attempt.saturating_add(1) < MAX_RETRY_ATTEMPTS,
-            MoveFailure::Rejected => false,
-        };
-        if retry {
-            let delay = match &err {
-                EngineError::Api(api) => api.retry_after_secs(),
-                _ => None,
-            }
-            .unwrap_or_else(|| 1u64 << op.attempt.min(5));
-            self.index
-                .requeue_move(op, now_unix().saturating_add(delay.max(1) as i64))
-                .await?;
+        if let Some(retry_at) = next_retry_at(&err, op.attempt) {
+            self.index.requeue_move(op, retry_at).await?;
             eprintln!(
                 "[yadiskd] op requeued: kind=Move from={} path={} err={err}",
                 payload.from, payload.path
@@ -882,6 +929,7 @@ impl SyncEngine {
                 .relocate_tree(&payload.path, &payload.from)
                 .await?;
         }
+        self.index.complete_op(op).await?;
         self.structure_epoch.fetch_add(1, Ordering::SeqCst);
         eprintln!(
             "[yadiskd] op failed: kind=Move from={} path={} err={err}",

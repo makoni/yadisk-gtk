@@ -2,6 +2,7 @@
 
 use std::{fs, path::PathBuf};
 
+use futures_util::TryStreamExt;
 use sqlx::{Row, SqlitePool, migrate::Migrator, sqlite::SqliteConnectOptions};
 use thiserror::Error;
 
