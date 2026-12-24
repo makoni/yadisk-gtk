@@ -689,15 +689,6 @@ async fn prune_removed_materialized_paths(
     Ok(())
 }
 
-fn error_contains_enosys(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::raw_os_error)
-            == Some(38)
-    })
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SyncRootIdentity {
     dev: u64,

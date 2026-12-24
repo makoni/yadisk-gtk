@@ -14,3 +14,7 @@ pub const DBUS_ERROR_INVALID_PATH: &str = "me.spaceinbox.yadisk.Sync1.Error.Inva
 pub const DBUS_ERROR_FAILED: &str = "me.spaceinbox.yadisk.Sync1.Error.Failed";
 
 pub const KEYRING_SERVICE: &str = APP_ID_BASE;
+/// Name of the FUSE mount in the system mount table.
+pub const FUSE_MOUNT_NAME: &str = "yadisk-fuse";
+/// Folder inside the cache for content written through the mount.
+pub const FUSE_STAGING_DIR: &str = "mount-staging";

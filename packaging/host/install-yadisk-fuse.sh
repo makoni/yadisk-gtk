@@ -16,25 +16,13 @@ run_privileged() {
   return 127
 }
 
-if ! command -v pkg-config >/dev/null 2>&1; then
-  if (command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1) && command -v apt-get >/dev/null 2>&1; then
-    echo "[install] pkg-config is missing; installing it"
+if ! command -v fusermount3 >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "[install] fusermount3 is missing; installing fuse3"
     run_privileged apt-get update
-    run_privileged apt-get install -y pkg-config
+    run_privileged apt-get install -y fuse3
   else
-    echo "[install] missing dependency: pkg-config" >&2
-    exit 1
-  fi
-fi
-
-if ! pkg-config --exists fuse3; then
-  if (command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1) && command -v apt-get >/dev/null 2>&1; then
-    echo "[install] fuse3 development files are missing; installing libfuse3-dev"
-    run_privileged apt-get update
-    run_privileged apt-get install -y libfuse3-dev
-  else
-    echo "[install] missing dependency: fuse3.pc (install libfuse3-dev)" >&2
-    echo "[install] hint: set PKG_CONFIG_PATH if fuse3.pc is in a non-standard location" >&2
+    echo "[install] missing dependency: fusermount3 (install fuse3)" >&2
     exit 1
   fi
 fi
@@ -44,7 +32,7 @@ cargo build -p yadisk-fuse --release --features fuse-mount
 
 install_dir="${HOME}/.local/bin"
 mkdir -p "${install_dir}"
-install -m 0755 "target/release/yadisk-fuse" "${install_dir}/yadisk-fuse"
+install -m 0755 "${CARGO_TARGET_DIR:-target}/release/yadisk-fuse" "${install_dir}/yadisk-fuse"
 
 echo "[install] installed: ${install_dir}/yadisk-fuse"
 

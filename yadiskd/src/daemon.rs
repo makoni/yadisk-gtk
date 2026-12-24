@@ -14,7 +14,9 @@ use yadisk_core::YadiskClient;
 #[cfg(test)]
 use yadisk_core::{ApiErrorClass, DiskInfo, OAuthClient};
 use yadisk_integrations::i18n::tr;
-use yadisk_integrations::ids::{DBUS_NAME_SYNC, DBUS_OBJECT_PATH_CONTROL, DBUS_OBJECT_PATH_SYNC};
+use yadisk_integrations::ids::{
+    DBUS_NAME_SYNC, DBUS_OBJECT_PATH_CONTROL, DBUS_OBJECT_PATH_SYNC, FUSE_MOUNT_NAME,
+};
 use zbus::connection::Builder as ConnectionBuilder;
 use zbus::object_server::SignalEmitter;
 
@@ -109,9 +111,12 @@ pub struct DaemonRuntime {
 
 impl DaemonRuntime {
     pub async fn bootstrap(config: DaemonConfig) -> anyhow::Result<Self> {
-        tokio::fs::create_dir_all(&config.sync_root)
-            .await
-            .with_context(|| format!("failed to create sync root at {:?}", config.sync_root))?;
+        match tokio::fs::create_dir_all(&config.sync_root).await {
+            // Left by a crashed mount, which cleans up when it starts again.
+            Err(_) if is_fuse_mounted(&config.sync_root) => {}
+            result => result
+                .with_context(|| format!("failed to create sync root at {:?}", config.sync_root))?,
+        }
         tokio::fs::create_dir_all(&config.cache_root)
             .await
             .with_context(|| format!("failed to create cache root at {:?}", config.cache_root))?;
@@ -164,14 +169,16 @@ impl DaemonRuntime {
         );
 
         let daemon_status = ControlDbusService::daemon_status_handle();
+        let folder = Arc::new(SyncFolder::new(
+            self.config.sync_root.clone(),
+            self.config.cache_root.clone(),
+            self.config.remote_root.clone(),
+        ));
         let dbus_connection = ConnectionBuilder::session()?
             .name(DBUS_NAME_SYNC)?
             .serve_at(
                 DBUS_OBJECT_PATH_SYNC,
-                SyncDbusService::with_engine(
-                    Arc::clone(&self.engine),
-                    self.config.sync_root.clone(),
-                ),
+                SyncDbusService::with_engine(Arc::clone(&self.engine), Arc::clone(&folder)),
             )?
             .serve_at(
                 DBUS_OBJECT_PATH_CONTROL,
@@ -193,7 +200,6 @@ impl DaemonRuntime {
             }
         });
         let _ = tray_state_tx.send(TraySyncState::Normal);
-        let local_events_enabled = Arc::new(AtomicBool::new(false));
         let sync_root_available = Arc::new(AtomicBool::new(
             is_sync_root_available(&self.config.sync_root).await,
         ));
@@ -231,7 +237,9 @@ impl DaemonRuntime {
                         watcher = None;
                         watcher_generation = current_generation;
                     }
-                    if !sync_root_available_watcher.load(Ordering::SeqCst) {
+                    if !sync_root_available_watcher.load(Ordering::SeqCst)
+                        || is_fuse_mounted(&watcher_sync_root)
+                    {
                         watcher = None;
                         warned = false;
                         if sleep_or_shutdown(&shutdown_watcher, Duration::from_secs(1)).await {
@@ -373,42 +381,40 @@ impl DaemonRuntime {
         let materialize_sync_root = self.config.sync_root.clone();
         let materialize_cache_root = self.config.cache_root.clone();
         let materialize_remote_root = self.config.remote_root.clone();
-        let local_events_enabled_materialize = Arc::clone(&local_events_enabled);
+        let folder_materialize = Arc::clone(&folder);
         let sync_root_available_materialize = Arc::clone(&sync_root_available);
         let materialize_refresh_requested_materialize = Arc::clone(&materialize_refresh_requested);
         let shutdown_materialize = shutdown.child_token();
         let materialize_handle = tokio::spawn(async move {
-            let mut initial_logged = false;
-            let mut materialize_enabled = true;
             let mut history = MaterializeHistory::default();
             loop {
                 if shutdown_materialize.is_cancelled() {
                     break;
                 }
-                if !materialize_enabled {
-                    if sleep_or_shutdown(&shutdown_materialize, Duration::from_secs(5)).await {
-                        break;
-                    }
-                    continue;
-                }
-                if !engine_for_materialize.has_token()
+                let access = folder_materialize.access.read().await;
+                let mounted = folder_materialize
+                    .belongs_to_mount(&engine_for_materialize)
+                    .await
+                    .unwrap_or(true);
+                if mounted
+                    || !engine_for_materialize.has_token()
                     || !sync_root_available_materialize.load(Ordering::SeqCst)
                 {
                     // Events are dropped meanwhile, so start over with a scan.
-                    initial_logged = false;
+                    folder_materialize.reset();
                     history = MaterializeHistory::default();
-                    local_events_enabled_materialize.store(false, Ordering::SeqCst);
+                    drop(access);
                     if sleep_or_shutdown(&shutdown_materialize, Duration::from_secs(1)).await {
                         break;
                     }
                     continue;
                 }
                 if materialize_refresh_requested_materialize.swap(false, Ordering::SeqCst) {
-                    initial_logged = false;
+                    folder_materialize.reset();
                     history = MaterializeHistory::default();
-                    local_events_enabled_materialize.store(false, Ordering::SeqCst);
                 }
-                let scanned = if initial_logged {
+                let in_sync = folder_materialize.in_sync.load(Ordering::SeqCst);
+                let scanned = if in_sync {
                     ingest_missed_paths(
                         &engine_for_materialize,
                         &materialize_sync_root,
@@ -430,7 +436,8 @@ impl DaemonRuntime {
                     eprintln!("[yadiskd] local scan error: {err}");
                     // Without the scan deleted files would be restored and local
                     // changes missed, so try again before touching anything.
-                    if !initial_logged {
+                    if !in_sync {
+                        drop(access);
                         if sleep_or_shutdown(&shutdown_materialize, Duration::from_secs(5)).await {
                             break;
                         }
@@ -456,7 +463,7 @@ impl DaemonRuntime {
                         {
                             Ok(current_paths) => {
                                 let removable = history.finish_pass(current_paths);
-                                if initial_logged
+                                if in_sync
                                     && let Err(err) = prune_removed_materialized_paths(
                                         &removable,
                                         &history.materialized,
@@ -474,26 +481,22 @@ impl DaemonRuntime {
                             }
                         }
 
-                        if !initial_logged {
+                        if !in_sync {
                             eprintln!("[yadiskd] metadata tree initialized: {total_items} entries");
-                            local_events_enabled_materialize.store(true, Ordering::SeqCst);
-                            initial_logged = true;
+                            folder_materialize
+                                .events_enabled
+                                .store(true, Ordering::SeqCst);
+                            folder_materialize.in_sync.store(true, Ordering::SeqCst);
                             // Changes made during this pass had no events.
                             history.passes_since_scan = RESCAN_PASSES;
                         }
                     }
                     Err(err) => {
-                        local_events_enabled_materialize.store(false, Ordering::SeqCst);
-                        if error_contains_enosys(&err) {
-                            eprintln!(
-                                "[yadiskd] materialization disabled: filesystem does not support required write operations"
-                            );
-                            materialize_enabled = false;
-                        } else {
-                            eprintln!("[yadiskd] materialize error: {err}");
-                        }
+                        folder_materialize.reset();
+                        eprintln!("[yadiskd] materialize error: {err}");
                     }
                 }
+                drop(access);
                 if sleep_or_shutdown(&shutdown_materialize, Duration::from_secs(1)).await {
                     break;
                 }
@@ -504,7 +507,7 @@ impl DaemonRuntime {
         let storage_sync_root = self.config.sync_root.clone();
         let sync_root_available_storage = Arc::clone(&sync_root_available);
         let sync_root_generation_storage = Arc::clone(&sync_root_generation);
-        let local_events_enabled_storage = Arc::clone(&local_events_enabled);
+        let folder_storage = Arc::clone(&folder);
         let materialize_refresh_requested_storage = Arc::clone(&materialize_refresh_requested);
         let shutdown_storage = shutdown.child_token();
         let storage_handle = tokio::spawn(async move {
@@ -536,7 +539,7 @@ impl DaemonRuntime {
                                 storage_sync_root.display()
                             );
                         }
-                        local_events_enabled_storage.store(false, Ordering::SeqCst);
+                        folder_storage.events_enabled.store(false, Ordering::SeqCst);
                         materialize_refresh_requested_storage.store(true, Ordering::SeqCst);
                         sync_root_generation_storage.fetch_add(1, Ordering::SeqCst);
                         if let Err(err) = engine_for_storage.requeue_orphaned_work().await {
@@ -547,7 +550,7 @@ impl DaemonRuntime {
                             "[yadiskd] sync root unavailable, pausing local operations: {}",
                             storage_sync_root.display()
                         );
-                        local_events_enabled_storage.store(false, Ordering::SeqCst);
+                        folder_storage.events_enabled.store(false, Ordering::SeqCst);
                         materialize_refresh_requested_storage.store(false, Ordering::SeqCst);
                         engine_for_storage.cancel_all_transfers();
                     }
@@ -739,7 +742,7 @@ impl DaemonRuntime {
             let local_sync_root = self.config.sync_root.clone();
             let local_cache_root = self.config.cache_root.clone();
             let local_remote_root = self.config.remote_root.clone();
-            let local_events_enabled_local = Arc::clone(&local_events_enabled);
+            let folder_local = Arc::clone(&folder);
             let sync_root_available_local = Arc::clone(&sync_root_available);
             let shutdown_local = shutdown.child_token();
             Some(tokio::spawn(async move {
@@ -752,7 +755,8 @@ impl DaemonRuntime {
                             None => break,
                         },
                     };
-                    if !local_events_enabled_local.load(Ordering::SeqCst) {
+                    let _access = folder_local.access.read().await;
+                    if !folder_local.events_enabled.load(Ordering::SeqCst) {
                         continue;
                     }
                     if !sync_root_available_local.load(Ordering::SeqCst) {
@@ -874,6 +878,7 @@ async fn shutdown_task(name: &str, mut handle: JoinHandle<()>) {
 include!("daemon_helpers.rs");
 include!("daemon_materialize.rs");
 include!("daemon_scan.rs");
+include!("daemon_mount.rs");
 
 #[cfg(test)]
 #[path = "daemon_tests.rs"]

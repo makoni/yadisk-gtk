@@ -150,6 +150,48 @@ impl IndexStore {
         rows.iter().map(tree_entry_from_row).collect()
     }
 
+    /// The visible content of a folder. Paths whose deletion is queued are gone
+    /// for the user.
+    pub async fn list_children(&self, dir: &str) -> Result<Vec<TreeEntry>, IndexError> {
+        let dir = dir.trim_end_matches('/');
+        let rows = sqlx::query(
+            "SELECT i.id, i.path, i.parent_path, i.name, i.item_type, i.size, i.modified, i.hash,
+                    i.resource_id, i.last_synced_hash, i.last_synced_modified,
+                    s.state, s.dirty,
+                    l.item_id AS local_id, l.size AS local_size, l.modified_ns, l.inode,
+                    l.created_ns, l.hash AS local_hash
+             FROM items i
+             LEFT JOIN states s ON s.item_id = i.id
+             LEFT JOIN local_files l ON l.item_id = i.id
+             WHERE i.parent_path IN (?1, ?1 || '/')
+                AND (COALESCE(s.dirty, 0) = 1 OR NOT EXISTS (
+                    SELECT 1 FROM ops_queue o WHERE o.kind = 'delete' AND o.path = i.path
+                ))
+             ORDER BY i.path ASC",
+        )
+        .bind(dir)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(tree_entry_from_row).collect()
+    }
+
+    /// Like `get_tree_entry`, but only for what `list_children` shows.
+    pub async fn get_visible_entry(&self, path: &str) -> Result<Option<TreeEntry>, IndexError> {
+        let Some(entry) = self.get_tree_entry(path).await? else {
+            return Ok(None);
+        };
+        let deleted = !entry.dirty && self.has_op(OperationKind::Delete, path).await?;
+        Ok((!deleted).then_some(entry))
+    }
+
+    pub async fn delete_local_file(&self, item_id: i64) -> Result<(), IndexError> {
+        sqlx::query("DELETE FROM local_files WHERE item_id = ?1")
+            .bind(item_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn get_tree_entry(&self, path: &str) -> Result<Option<TreeEntry>, IndexError> {
         let row = sqlx::query(
             "SELECT i.id, i.path, i.parent_path, i.name, i.item_type, i.size, i.modified, i.hash,

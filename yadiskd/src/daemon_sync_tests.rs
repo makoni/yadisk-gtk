@@ -3,166 +3,11 @@
 
 use super::*;
 use crate::sync::index::ItemInput;
-use serde_json::json;
-use std::collections::BTreeMap;
-use std::sync::Mutex;
-use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::any};
+use fake_disk::FakeDisk;
+use wiremock::{Mock, MockServer, matchers::any};
 
-#[derive(Clone)]
-struct RemoteEntry {
-    id: u32,
-    /// `None` for folders.
-    content: Option<Vec<u8>>,
-}
-
-#[derive(Default)]
-struct RemoteState {
-    origin: String,
-    entries: BTreeMap<String, RemoteEntry>,
-    trash: Vec<String>,
-    next_id: u32,
-    /// Status returned for any request whose "METHOD route" contains the key.
-    failures: HashMap<&'static str, u16>,
-    log: Vec<String>,
-    delay: Duration,
-}
-
-impl RemoteState {
-    fn put(&mut self, path: &str, content: Option<&[u8]>) {
-        self.next_id += 1;
-        let id = self.entries.get(path).map_or(self.next_id, |e| e.id);
-        let content = content.map(<[u8]>::to_vec);
-        self.entries
-            .insert(path.into(), RemoteEntry { id, content });
-    }
-
-    fn subtree(&self, path: &str) -> Vec<String> {
-        self.entries
-            .keys()
-            .filter(|p| *p == path || p.starts_with(&format!("{path}/")))
-            .cloned()
-            .collect()
-    }
-
-    fn has_parent(&self, path: &str) -> bool {
-        let parent = path.rsplit_once('/').unwrap().0;
-        parent == "disk:" || self.entries.contains_key(parent)
-    }
-
-    fn describe(&self, path: &str) -> serde_json::Value {
-        let entry = &self.entries[path];
-        json!({
-            "path": path,
-            "name": path.rsplit('/').next().unwrap(),
-            "type": if entry.content.is_some() { "file" } else { "dir" },
-            "size": entry.content.as_ref().map(Vec::len),
-            "modified": "2024-01-01T00:00:00Z",
-            "resource_id": format!("rid-{}", entry.id),
-            "md5": entry.content.as_ref().map(|c| format!("{:x}", md5::compute(c))),
-        })
-    }
-}
-
-#[derive(Clone, Default)]
-struct FakeDisk(Arc<Mutex<RemoteState>>);
-
-impl Respond for FakeDisk {
-    fn respond(&self, request: &Request) -> ResponseTemplate {
-        let delay = self.0.lock().unwrap().delay;
-        self.answer(request).set_delay(delay)
-    }
-}
-
-impl FakeDisk {
-    fn answer(&self, request: &Request) -> ResponseTemplate {
-        let mut disk = self.0.lock().unwrap();
-        let query: HashMap<String, String> = request.url.query_pairs().into_owned().collect();
-        let path = query.get("path").cloned().unwrap_or_default();
-        let route = request.url.path().to_string();
-        disk.log.push(format!("{} {route} {path}", request.method));
-        if let Some(status) = disk
-            .failures
-            .iter()
-            .find(|(key, _)| format!("{} {route}", request.method).contains(*key))
-            .map(|(_, status)| *status)
-        {
-            return ResponseTemplate::new(status);
-        }
-        let not_found = ResponseTemplate::new(404);
-        let origin = disk.origin.clone();
-        let link = |href: String| json!({"href": href, "method": "GET", "templated": false});
-
-        match (request.method.as_str(), route.as_str()) {
-            ("PUT", "/v1/disk/resources/move") => {
-                let from = &query["from"];
-                let moved = disk.subtree(from);
-                if moved.is_empty() {
-                    return not_found;
-                }
-                for old in moved {
-                    let entry = disk.entries.remove(&old).unwrap();
-                    disk.entries.insert(old.replacen(from, &path, 1), entry);
-                }
-                ResponseTemplate::new(201).set_body_json(link(origin))
-            }
-            ("DELETE", "/v1/disk/resources") => {
-                assert!(!query.contains_key("permanently"));
-                let removed = disk.subtree(&path);
-                if removed.is_empty() {
-                    return not_found;
-                }
-                for old in removed {
-                    disk.entries.remove(&old);
-                    disk.trash.push(old);
-                }
-                ResponseTemplate::new(204)
-            }
-            ("PUT", "/v1/disk/resources")
-                if disk.entries.contains_key(&path) || !disk.has_parent(&path) =>
-            {
-                ResponseTemplate::new(409)
-            }
-            ("PUT", "/v1/disk/resources") => {
-                disk.put(&path, None);
-                ResponseTemplate::new(201).set_body_json(link(origin))
-            }
-            ("GET", "/v1/disk/resources/upload") if !disk.has_parent(&path) => {
-                ResponseTemplate::new(409)
-            }
-            ("GET", "/v1/disk/resources/upload" | "/v1/disk/resources/download") => {
-                let mut href = url::Url::parse(&format!("{origin}/content")).unwrap();
-                href.query_pairs_mut().append_pair("path", &path);
-                ResponseTemplate::new(200).set_body_json(link(href.into()))
-            }
-            ("PUT", "/content") => {
-                disk.put(&path, Some(&request.body));
-                ResponseTemplate::new(201)
-            }
-            ("GET", "/content") => match disk.entries.get(&path) {
-                Some(entry) => {
-                    ResponseTemplate::new(200).set_body_bytes(entry.content.clone().unwrap())
-                }
-                None => not_found,
-            },
-            ("GET", "/v1/disk/resources") if query.contains_key("limit") => {
-                let parent = path.trim_end_matches('/');
-                let items: Vec<_> = disk
-                    .entries
-                    .keys()
-                    .filter(|p| p.rsplit_once('/').unwrap().0 == parent)
-                    .map(|p| disk.describe(p))
-                    .collect();
-                ResponseTemplate::new(200).set_body_json(json!({"_embedded": {
-                    "limit": 100, "offset": 0, "total": items.len(), "items": items,
-                }}))
-            }
-            ("GET", "/v1/disk/resources") if disk.entries.contains_key(&path) => {
-                ResponseTemplate::new(200).set_body_json(disk.describe(&path))
-            }
-            _ => not_found,
-        }
-    }
-}
+#[path = "fake_disk.rs"]
+mod fake_disk;
 
 struct Harness {
     disk: FakeDisk,
@@ -1072,4 +917,78 @@ async fn display_states_agree_with_the_state_of_each_path() {
     use crate::sync::engine::PathDisplayState;
     assert_eq!(state("disk:/Mixed"), PathDisplayState::Partial);
     assert_eq!(state("disk:/Mixed/Full"), PathDisplayState::Cached);
+}
+
+fn folder(h: &Harness) -> SyncFolder {
+    SyncFolder::new(
+        h.sync.path().to_path_buf(),
+        h.cache.path().to_path_buf(),
+        "disk:/".into(),
+    )
+}
+
+#[tokio::test]
+async fn folder_handed_to_a_mount_is_emptied_and_filled_again() {
+    let mut h = Harness::start(&[
+        ("disk:/Docs", None),
+        ("disk:/Docs/a.txt", Some(b"A")),
+        ("disk:/b.txt", Some(b"B")),
+        ("disk:/c.txt", Some(b"C")),
+    ])
+    .await;
+    h.download("disk:/Docs/a.txt").await;
+    let folder = folder(&h);
+    // The first synchronization is not finished.
+    folder.prepare_for_mount(&h.engine).await.unwrap_err();
+    assert!(!folder.belongs_to_mount(&h.engine).await.unwrap());
+    folder.in_sync.store(true, Ordering::SeqCst);
+
+    h.watcher = None;
+    folder.prepare_for_mount(&h.engine).await.unwrap();
+    assert_eq!(std::fs::read_dir(h.sync.path()).unwrap().count(), 0);
+    assert!(folder.belongs_to_mount(&h.engine).await.unwrap());
+    // Repeated after a restart of the mount.
+    folder.prepare_for_mount(&h.engine).await.unwrap();
+
+    h.engine.remove_path("disk:/b.txt").await.unwrap();
+    h.work().await;
+    let before = h.remote();
+    h.while_stopped(|_| {}).await;
+    h.settle().await;
+    assert_eq!(h.remote(), before);
+    assert_eq!(h.remote_trash(), ["disk:/b.txt"]);
+    assert_eq!(std::fs::read(h.local("Docs/a.txt")).unwrap(), b"A");
+    assert!(h.local("c.txt").exists() && !h.local("b.txt").exists());
+}
+
+#[tokio::test]
+async fn folder_with_unsynced_files_is_not_handed_to_a_mount() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"A"))]).await;
+    h.download("disk:/a.txt").await;
+    let folder = folder(&h);
+    folder.in_sync.store(true, Ordering::SeqCst);
+
+    std::fs::write(h.local("new.txt"), b"new").unwrap();
+    folder.prepare_for_mount(&h.engine).await.unwrap_err();
+    std::fs::remove_file(h.local("new.txt")).unwrap();
+    std::fs::write(h.local("a.txt"), b"edited").unwrap();
+    folder.prepare_for_mount(&h.engine).await.unwrap_err();
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"edited");
+
+    h.settle().await;
+    folder.prepare_for_mount(&h.engine).await.unwrap();
+    assert!(!h.local("a.txt").exists());
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"edited")]);
+}
+
+#[test]
+fn recognizes_its_own_mount_only() {
+    let table = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+        90 22 0:50 / /home/u/Yandex\\040Disk rw,nosuid shared:9 - fuse yadisk-fuse rw,user_id=1\n\
+        91 22 0:51 / /mnt/other rw - fuse.sshfs host: rw\n";
+    assert!(is_mounted_in(table, Path::new("/home/u/Yandex Disk")));
+    assert!(!is_mounted_in(table, Path::new("/mnt/other")));
+    assert!(!is_mounted_in(table, Path::new("/home/u")));
+    let covered = format!("{table}92 90 0:52 / /home/u/Yandex\\040Disk rw - tmpfs tmpfs rw\n");
+    assert!(!is_mounted_in(&covered, Path::new("/home/u/Yandex Disk")));
 }
