@@ -14,6 +14,9 @@ struct MaterializeHistory {
     materialized: HashSet<PathBuf>,
     missing: HashSet<PathBuf>,
     stale: HashSet<PathBuf>,
+    /// Local paths without an index entry found by the last scan.
+    untracked: HashSet<String>,
+    passes_since_scan: u32,
 }
 
 impl MaterializeHistory {
@@ -149,11 +152,24 @@ async fn materialize_sync_tree(
     for entry in entries {
         let local_path = sync_path_for(sync_root, &entry.item.path)?;
         let exists = tokio::fs::try_exists(&local_path).await?;
-        if !exists && history.just_disappeared(&local_path, &missing_before) {
-            continue;
+        if !exists {
+            // A missing path in this state is being deleted, downloaded for the
+            // first time or uploaded and removed right away.
+            if history.just_disappeared(&local_path, &missing_before)
+                || matches!(entry.state, Some(FileState::Syncing))
+            {
+                continue;
+            }
         }
         if entry.item.item_type == ItemType::Dir {
             tokio::fs::create_dir_all(&local_path).await?;
+            let record = local_file_record(&tokio::fs::metadata(&local_path).await?, None);
+            let is_recorded = entry.local.as_ref().is_some_and(|recorded| {
+                recorded.inode == record.inode && recorded.created_ns == record.created_ns
+            });
+            if !is_recorded {
+                engine.set_local_file(&entry.item.path, &record).await?;
+            }
             touched_dirs.insert(local_path);
             continue;
         }
@@ -191,9 +207,6 @@ async fn create_local_file(
             fill_local_file(engine, &cache_path, local_path, None, &entry).await?;
             return Ok(());
         }
-    }
-    if matches!(entry.state, Some(FileState::Syncing)) {
-        return Ok(());
     }
     match tokio::fs::OpenOptions::new()
         .create_new(true)

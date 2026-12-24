@@ -225,8 +225,24 @@ async fn handle_local_event(
     if let Err(err) = Box::pin(mirror_local_event_to_cache(sync_root, cache_root, &event)).await {
         eprintln!("[yadiskd] local cache mirror error: {err}");
     }
+    let folder = match &event {
+        LocalEvent::Mkdir { path } | LocalEvent::Move { to: path, .. } => Some(path.clone()),
+        _ => None,
+    };
     if let Err(err) = Box::pin(engine.ingest_local_event(event)).await {
         eprintln!("[yadiskd] local ingest error: {err}");
+    }
+    if let Some(folder) = folder
+        && let Err(err) = Box::pin(ingest_untracked_below(
+            engine,
+            sync_root,
+            cache_root,
+            remote_root,
+            &folder,
+        ))
+        .await
+    {
+        eprintln!("[yadiskd] local scan error: {err}");
     }
 }
 
@@ -582,15 +598,7 @@ async fn prune_removed_materialized_paths(
         }
 
         if let Ok(relative) = path.strip_prefix(sync_root) {
-            let remote_path = format!(
-                "{}/{}",
-                if remote_root.starts_with("disk:") {
-                    "disk:"
-                } else {
-                    ""
-                },
-                relative.to_string_lossy()
-            );
+            let remote_path = remote_path_for(relative, remote_root);
             let cache_path = crate::sync::paths::cache_path_for(cache_root, &remote_path)?;
             match tokio::fs::symlink_metadata(&cache_path).await {
                 Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {

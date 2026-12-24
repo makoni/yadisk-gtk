@@ -405,6 +405,35 @@ impl DaemonRuntime {
                     history = MaterializeHistory::default();
                     local_events_enabled_materialize.store(false, Ordering::SeqCst);
                 }
+                let scanned = if initial_logged {
+                    ingest_missed_paths(
+                        &engine_for_materialize,
+                        &materialize_sync_root,
+                        &materialize_cache_root,
+                        &materialize_remote_root,
+                        &mut history,
+                    )
+                    .await
+                } else {
+                    apply_offline_changes(
+                        &engine_for_materialize,
+                        &materialize_sync_root,
+                        &materialize_cache_root,
+                        &materialize_remote_root,
+                    )
+                    .await
+                };
+                if let Err(err) = scanned {
+                    eprintln!("[yadiskd] local scan error: {err}");
+                    // Without the scan deleted files would be restored and local
+                    // changes missed, so try again before touching anything.
+                    if !initial_logged {
+                        if sleep_or_shutdown(&shutdown_materialize, Duration::from_secs(5)).await {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 match materialize_sync_tree(
                     &engine_for_materialize,
                     &materialize_sync_root,
@@ -446,6 +475,8 @@ impl DaemonRuntime {
                             eprintln!("[yadiskd] metadata tree initialized: {total_items} entries");
                             local_events_enabled_materialize.store(true, Ordering::SeqCst);
                             initial_logged = true;
+                            // Changes made during this pass had no events.
+                            history.passes_since_scan = RESCAN_PASSES;
                         }
                     }
                     Err(err) => {
@@ -850,6 +881,7 @@ async fn shutdown_task(name: &str, mut handle: JoinHandle<()>) {
 
 include!("daemon_helpers.rs");
 include!("daemon_materialize.rs");
+include!("daemon_scan.rs");
 
 #[cfg(test)]
 #[path = "daemon_tests.rs"]
