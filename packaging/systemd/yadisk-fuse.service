@@ -1,5 +1,6 @@
 [Unit]
-Description=Yandex Disk FUSE mount lifecycle
+Description=Yandex Disk folder (FUSE mount)
+# Started together with yadiskd.service.
 After=yadiskd.service
 Requires=yadiskd.service
 BindsTo=yadiskd.service
@@ -11,6 +12,3 @@ Type=simple
 ExecStart=%h/.local/bin/yadisk-fuse
 Restart=on-failure
 RestartSec=5
-
-[Install]
-WantedBy=default.target

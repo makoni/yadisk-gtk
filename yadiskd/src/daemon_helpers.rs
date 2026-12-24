@@ -768,6 +768,10 @@ fn sync_path_for(sync_root: &Path, remote_path: &str) -> anyhow::Result<PathBuf>
     Ok(local)
 }
 
+/// A file that was just downloaded may not have been opened yet.
+const EVICTION_MIN_AGE_SECS: i64 = if cfg!(test) { 0 } else { 300 };
+
+/// Removes the longest unused content the user has not asked to keep offline.
 async fn run_cache_eviction_once(
     engine: &SyncEngine,
     cache_root: &Path,
@@ -803,6 +807,8 @@ async fn run_cache_eviction_once(
         return Ok(());
     }
 
+    let now = unix_nanos(Ok(std::time::SystemTime::now())) / 1_000_000_000;
+    candidates.retain(|entry| now - entry.2 >= EVICTION_MIN_AGE_SECS);
     candidates.sort_by_key(|entry| entry.2);
     for (path, size, _) in candidates {
         if total_bytes <= max_bytes {

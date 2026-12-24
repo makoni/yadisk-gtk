@@ -409,7 +409,7 @@ impl SyncDbusService {
         eprintln!("[yadiskd] dbus Download path={path}");
         if let Some(engine) = &self.backend {
             for candidate in [&slash, &disk] {
-                match engine.enqueue_download(candidate).await {
+                match engine.keep_offline(candidate).await {
                     Ok(_) => {
                         eprintln!("[yadiskd] dbus Download queued path={candidate}");
                         return Ok(());
@@ -537,6 +537,20 @@ impl SyncDbusService {
         )
     }
 
+    /// Whether the folder is meant to be a FUSE mount.
+    async fn uses_mount(&self) -> bool {
+        self.folder.uses_mount
+    }
+
+    /// Downloads a file that is being opened. It may be removed again later.
+    async fn fetch(&self, path: &str) -> zbus::fdo::Result<()> {
+        self.engine()?
+            .enqueue_download(Self::index_path(path)?)
+            .await
+            .map(drop)
+            .map_err(log_mount_error)
+    }
+
     /// Hands the sync folder over to a FUSE mount.
     async fn prepare_mount(&self) -> zbus::fdo::Result<()> {
         self.folder
@@ -551,6 +565,7 @@ impl SyncDbusService {
         if staged.parent() != Some(staging.as_path()) || !staged.is_file() {
             return Err(map_to_fdo(DbusServiceError::InvalidPath));
         }
+        let _access = self.folder.use_files().await;
         self.engine()?
             .commit_file(
                 Self::index_path(path)?,
@@ -562,6 +577,7 @@ impl SyncDbusService {
     }
 
     async fn make_directory(&self, path: &str) -> zbus::fdo::Result<()> {
+        let _access = self.folder.use_files().await;
         self.engine()?
             .make_directory(Self::index_path(path)?)
             .await
@@ -569,6 +585,7 @@ impl SyncDbusService {
     }
 
     async fn remove_path(&self, path: &str) -> zbus::fdo::Result<()> {
+        let _access = self.folder.use_files().await;
         self.engine()?
             .remove_path(Self::index_path(path)?)
             .await
@@ -576,6 +593,7 @@ impl SyncDbusService {
     }
 
     async fn rename_path(&self, from: &str, to: &str) -> zbus::fdo::Result<()> {
+        let _access = self.folder.use_files().await;
         self.engine()?
             .rename_path(Self::index_path(from)?, Self::index_path(to)?)
             .await

@@ -2,6 +2,8 @@
 Description=Yandex Disk sync daemon
 After=network-online.target
 Wants=network-online.target
+# Shows the folder.
+Wants=yadisk-fuse.service
 
 [Service]
 Type=simple

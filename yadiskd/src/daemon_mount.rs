@@ -9,6 +9,9 @@ pub struct SyncFolder {
     pub sync_root: PathBuf,
     pub cache_root: PathBuf,
     pub remote_root: String,
+    /// Whether the folder is meant to be a mount. A plain one is then only kept
+    /// until everything in it is in the cloud.
+    pub uses_mount: bool,
     /// Held shared while the daemon works with files in the folder.
     access: tokio::sync::RwLock<()>,
     /// Whether the folder matches the index apart from reported changes.
@@ -31,12 +34,31 @@ impl SyncFolder {
             sync_root,
             cache_root,
             remote_root,
+            uses_mount: false,
             access: tokio::sync::RwLock::new(()),
             in_sync: AtomicBool::new(false),
             events_enabled: AtomicBool::new(false),
             mount_seen: std::sync::Mutex::new(std::time::Instant::now()),
             generation: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_mount(mut self, uses_mount: bool) -> Self {
+        self.uses_mount = uses_mount;
+        self
+    }
+
+    /// Must be held while files of the current account change.
+    pub async fn use_files(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.access.read().await
+    }
+
+    /// Whether the user sees an empty folder although there should be a mount.
+    pub fn misses_mount(&self) -> bool {
+        self.uses_mount
+            && !is_fuse_mounted(&self.sync_root)
+            && !has_files(&self.sync_root)
+            && self.mount_seen.lock().expect("mount mutex poisoned").elapsed() >= MOUNT_GRACE
     }
 
     /// Makes the next pass start with a full scan.
@@ -49,6 +71,11 @@ impl SyncFolder {
     async fn belongs_to_mount(&self, engine: &SyncEngine) -> Result<bool, EngineError> {
         if is_fuse_mounted(&self.sync_root) {
             *self.mount_seen.lock().expect("mount mutex poisoned") = std::time::Instant::now();
+            return Ok(true);
+        }
+        // Files are there from the time before the mount, or somebody put them
+        // there while it was missing. They have to be uploaded first.
+        if self.uses_mount && !has_files(&self.sync_root) {
             return Ok(true);
         }
         if engine.sync_meta(MOUNT_KEY).await?.as_deref() != Some("1") {
@@ -70,9 +97,11 @@ impl SyncFolder {
         if is_fuse_mounted(&self.sync_root) {
             anyhow::bail!("already mounted");
         }
+        let is_empty = !has_files(&self.sync_root);
         let expected = engine.sync_meta(MOUNT_KEY).await?.as_deref() == Some("1");
         // Without a token nothing changes here before the check below.
-        if !expected && engine.has_token() && !self.in_sync.load(Ordering::SeqCst) {
+        let nothing_to_check = expected || self.uses_mount && is_empty;
+        if !nothing_to_check && engine.has_token() && !self.in_sync.load(Ordering::SeqCst) {
             anyhow::bail!("the folder is still being synchronized");
         }
         let found = scan_local_paths(&self.sync_root, &self.sync_root, &self.remote_root).await?;
@@ -87,6 +116,12 @@ impl SyncFolder {
 
         // From here on a missing file must not be taken for a deleted one.
         self.reset();
+        let present: HashSet<i64> = synced.iter().map(|(id, _)| *id).collect();
+        for entry in tree.values() {
+            if entry.local.is_some() && !present.contains(&entry.item.id) {
+                engine.forget_local_file(entry.item.id).await?;
+            }
+        }
         engine.set_sync_meta(MOUNT_KEY, "1").await?;
         engine.flush_index().await?;
         *self.mount_seen.lock().expect("mount mutex poisoned") = std::time::Instant::now();
@@ -117,7 +152,7 @@ impl SyncFolder {
             anyhow::bail!("the account has not changed");
         }
         if self.belongs_to_mount(engine).await? {
-            anyhow::bail!("stop yadisk-fuse.service first and wait half a minute");
+            return self.switch_account_of_mount(engine).await;
         }
         if engine.is_working() || !self.in_sync.load(Ordering::SeqCst) {
             anyhow::bail!("the folder is being synchronized, try again later");
@@ -164,6 +199,62 @@ impl SyncFolder {
         engine.start_over_with_current_account().await?;
         Ok(kept)
     }
+
+    /// With a mount the files are only in the cache.
+    async fn switch_account_of_mount(&self, engine: &SyncEngine) -> anyhow::Result<PathBuf> {
+        if engine.is_working() {
+            anyhow::bail!("the folder is being synchronized, try again later");
+        }
+        let staging = self.cache_root.join(FUSE_STAGING_DIR);
+        if std::fs::read_dir(&staging).is_ok_and(|mut files| files.next().is_some()) {
+            anyhow::bail!(
+                "close the files you are editing, unsaved changes are in {}",
+                staging.display()
+            );
+        }
+        let kept = free_name_next_to(&self.sync_root)?;
+        let cached = self.cache_root.join("disk:");
+        if cached.is_dir() {
+            move_folder(&cached, &kept)
+                .await
+                .context("failed to move the files of the previous account")?;
+        } else {
+            tokio::fs::create_dir(&kept).await?;
+        }
+        engine.start_over_with_current_account().await?;
+        Ok(kept)
+    }
+}
+
+/// Whether there is anything in the folder that belongs to the user.
+fn has_files(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|mut entries| {
+        entries.any(|entry| {
+            entry.is_ok_and(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| !is_ignored_temporary_name(name))
+            })
+        })
+    })
+}
+
+/// Moves a folder, also to another file system.
+async fn move_folder(from: &Path, to: &Path) -> anyhow::Result<()> {
+    match tokio::fs::rename(from, to).await {
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {}
+        result => return Ok(result?),
+    }
+    let copied = tokio::process::Command::new("cp")
+        .arg("-a")
+        .args(["--", "."])
+        .arg(to)
+        .current_dir(from)
+        .status();
+    tokio::fs::create_dir(to).await?;
+    anyhow::ensure!(copied.await?.success(), "failed to copy {}", from.display());
+    Ok(tokio::fs::remove_dir_all(from).await?)
 }
 
 fn free_name_next_to(folder: &Path) -> anyhow::Result<PathBuf> {

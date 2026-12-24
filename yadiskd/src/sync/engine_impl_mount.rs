@@ -14,8 +14,16 @@ impl SyncEngine {
             && !entry.dirty
             && entry.item.last_synced_hash.as_deref() != Some(base)
         {
-            // A newer version has arrived meanwhile, so both have to be kept.
-            self.index.set_synced_version(entry.item.id, None, None).await?;
+            // Removed from the cache while it was open, but still current.
+            // Otherwise a newer version has arrived, so both have to be kept.
+            let is_current = entry.item.hash.as_deref() == Some(base);
+            self.index
+                .set_synced_version(
+                    entry.item.id,
+                    is_current.then_some(base),
+                    entry.item.modified.filter(|_| is_current),
+                )
+                .await?;
         }
         let target = cache_path_for(&self.cache_root, path)?;
         if let Some(parent) = target.parent() {

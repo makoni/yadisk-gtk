@@ -250,6 +250,9 @@ fn localize_daemon_message(message: &str) -> String {
         "network unavailable" => tr("Network unavailable"),
         "sync root unavailable" => tr("Sync root unavailable"),
         "another account" => tr("Paused: another account is signed in"),
+        "folder is not mounted" => tr(
+            "The folder is not mounted. Check that the FUSE helper is installed, then press Restart.",
+        ),
         "sync engine reported an error" => tr("Sync engine reported an error"),
         other => other.to_string(),
     }

@@ -14,9 +14,10 @@ This project is open source under the `MIT` license. See [`LICENSE`](LICENSE).
 
 ## Overview
 
-- **Sync folder** (`~/Yandex Disk`): two-way synchronization in the background. Files that were not
-  downloaded are empty placeholders until you choose *Download* in Files.
-- **FUSE mount** (optional, same folder): files are downloaded when they are opened.
+- **Folder** (`~/Yandex Disk`): a FUSE mount with everything that is in the cloud. Files are
+  downloaded when they are opened, changes are uploaded in the background.
+- **Offline files**: *Download* in Files keeps a file or folder on the computer. Other opened files
+  are removed from the cache when it grows over 2 GB, the longest unused first.
 - **Files (Nautilus) extension**: state emblems and context menu actions.
 - **Sidebar entry in Files** through libcloudproviders, if the distribution builds Files with it
   (Ubuntu does not).
@@ -262,6 +263,16 @@ systemctl --user start yadisk-fuse.service
 ```bash
 bash packaging/host/install-nautilus-extension.sh && nautilus -q
 ```
+
+## Settings
+
+Put these into `~/.config/yadisk-gtk/oauth.env` and restart `yadiskd.service`:
+
+- `YADISK_CACHE_MAX_BYTES`: size limit for opened files that are not kept offline.
+- `YADISK_PLAIN_FOLDER=1`: use a plain folder instead of a mount. Files that are not downloaded are
+  then empty placeholders, and nothing is removed from the cache. Flatpak always works this way.
+
+A plain folder of an older version turns into a mount as soon as everything in it is uploaded.
 
 ## Packages
 

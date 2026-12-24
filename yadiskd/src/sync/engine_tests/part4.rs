@@ -39,7 +39,7 @@
             })
             .await
             .unwrap();
-        engine.enqueue_download("/Docs/A.txt").await.unwrap();
+        engine.keep_offline("/Docs/A.txt").await.unwrap();
         let state = engine.index.get_state(item.id).await.unwrap().unwrap();
         assert_eq!(state.state, FileState::Syncing);
 
@@ -115,7 +115,7 @@
             .unwrap();
         let state = engine.index.get_state(item.id).await.unwrap().unwrap();
         assert_eq!(state.state, FileState::Cached);
-        assert!(state.pinned);
+        assert!(!state.pinned);
     }
 
     #[tokio::test]

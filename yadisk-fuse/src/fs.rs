@@ -381,8 +381,14 @@ impl Mounted {
             return Ok(());
         }
         let path = self.path(ino)?;
-        let (cached, base) = self.fetch(&path)?;
-        let file = File::open(cached).map_err(io_error)?;
+        let (file, base) = loop {
+            let (cached, base) = self.fetch(&path)?;
+            match File::open(cached) {
+                // Removed from the cache or replaced a moment ago.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                result => break (result.map_err(io_error)?, base),
+            }
+        };
         let _ = self
             .runtime
             .block_on(self.index.touch_accessed_by_path(&path, now_unix()));

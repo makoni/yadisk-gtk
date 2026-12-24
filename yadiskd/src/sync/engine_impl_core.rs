@@ -234,6 +234,12 @@ impl SyncEngine {
         Ok(delta)
     }
 
+    /// Downloads and keeps the content until the user removes it.
+    pub async fn keep_offline(&self, path: &str) -> Result<i64, EngineError> {
+        self.pin_path(path, true).await?;
+        self.enqueue_download(path).await
+    }
+
     pub async fn enqueue_download(&self, path: &str) -> Result<i64, EngineError> {
         let item = self
             .index
@@ -254,7 +260,7 @@ impl SyncEngine {
             };
         }
         self.index
-            .set_state(item.id, FileState::Syncing, true, None)
+            .set_state(item.id, FileState::Syncing, None, None)
             .await?;
         Ok(self
             .index
@@ -302,7 +308,7 @@ impl SyncEngine {
             .set_state_with_meta(
                 item.id,
                 FileState::Syncing,
-                true,
+                None,
                 None,
                 StateMeta {
                     dirty: true,
@@ -346,7 +352,7 @@ impl SyncEngine {
             .set_state_with_meta(
                 item.id,
                 FileState::Syncing,
-                true,
+                None,
                 None,
                 StateMeta {
                     dirty: true,
@@ -495,7 +501,10 @@ impl SyncEngine {
             let Some(state) = self.index.get_state(item.id).await? else {
                 continue;
             };
-            if !state.dirty {
+            if !state.dirty && item.last_synced_hash.is_some() {
+                // An older version is there, so the file was being updated.
+                self.enqueue_download(&path).await?;
+            } else if !state.dirty {
                 self.index
                     .set_state(item.id, FileState::CloudOnly, state.pinned, None)
                     .await?;
@@ -527,7 +536,7 @@ impl SyncEngine {
         self.cancel_transfer(path);
         if let Some(item) = self.index.get_item_by_path(path).await? {
             self.index
-                .set_state(item.id, FileState::Syncing, true, None)
+                .set_state(item.id, FileState::Syncing, None, None)
                 .await?;
         }
         Ok(self
@@ -1069,14 +1078,13 @@ impl SyncEngine {
                     self.refresh_disk_info_cache();
                 }
                 let previous = self.index.get_state(item.id).await.ok().flatten();
-                let pinned = previous.as_ref().is_none_or(|state| state.pinned);
                 let was_dirty = previous.is_some_and(|state| state.dirty);
                 let _ = self
                     .index
                     .set_state_with_meta(
                         item.id,
                         FileState::Error,
-                        pinned,
+                        None,
                         Some(&err.to_string()),
                         StateMeta {
                             retry_at: None,

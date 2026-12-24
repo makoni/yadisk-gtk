@@ -608,3 +608,6 @@ msgstr "Синхронизация папки с Яндекс Диском"
 
 msgid "The desktop did not allow to change autostart"
 msgstr "Система не разрешила изменить автозапуск"
+
+msgid "The folder is not mounted. Check that the FUSE helper is installed, then press Restart."
+msgstr "Папка не смонтирована. Проверьте, что установлен модуль FUSE, и нажмите «Перезапустить»."

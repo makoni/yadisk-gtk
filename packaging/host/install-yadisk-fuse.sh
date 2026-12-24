@@ -41,4 +41,4 @@ if [[ ! -e "${unit_dir}/yadisk-fuse.service" ]]; then
   install -D -m 0644 packaging/systemd/yadisk-fuse.service "${unit_dir}/yadisk-fuse.service"
   systemctl --user daemon-reload || true
 fi
-echo "[install] start the mount: systemctl --user start yadisk-fuse.service"
+echo "[install] the mount starts together with yadiskd.service"

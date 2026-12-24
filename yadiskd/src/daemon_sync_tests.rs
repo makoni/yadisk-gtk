@@ -183,7 +183,7 @@ impl Harness {
     }
 
     async fn download(&mut self, path: &str) {
-        self.engine.enqueue_download(path).await.unwrap();
+        self.engine.keep_offline(path).await.unwrap();
         Box::pin(self.work()).await;
         Box::pin(self.materialize()).await;
         Box::pin(self.events()).await;
@@ -1206,4 +1206,126 @@ async fn saving_again_while_an_upload_finishes_is_not_a_conflict() {
         [("disk:/a.txt".to_string(), Some(b"v3".to_vec()))]
     );
     assert!(h.engine.list_conflicts().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_a_file_the_user_keeps_offline_is_pinned() {
+    let h = Harness::start(&[
+        ("disk:/D", None),
+        ("disk:/D/kept.txt", Some(b"kept")),
+        ("disk:/opened.txt", Some(b"open")),
+        ("disk:/own.txt", Some(b"old")),
+    ])
+    .await;
+    h.engine.keep_offline("disk:/D").await.unwrap();
+    h.engine.enqueue_download("disk:/opened.txt").await.unwrap();
+    let staged = h.cache.path().join("staged");
+    std::fs::write(&staged, b"new").unwrap();
+    let base = h.index.get_item_by_path("disk:/own.txt").await.unwrap();
+    h.engine
+        .commit_file("disk:/own.txt", &staged, base.unwrap().hash.as_deref())
+        .await
+        .unwrap();
+    h.work().await;
+
+    run_cache_eviction_once(&h.engine, h.cache.path(), "disk:/", 0)
+        .await
+        .unwrap();
+    let cached = |path| {
+        crate::sync::paths::cache_path_for(h.cache.path(), path)
+            .unwrap()
+            .exists()
+    };
+    assert!(cached("disk:/D/kept.txt"));
+    assert!(!cached("disk:/opened.txt") && !cached("disk:/own.txt"));
+    assert_eq!(
+        h.disk.0.lock().unwrap().entries["disk:/own.txt"].content,
+        Some(b"new".to_vec())
+    );
+    // The next listing must not bring them back.
+    h.poll().await;
+    h.work().await;
+    assert!(!cached("disk:/opened.txt") && cached("disk:/D/kept.txt"));
+}
+
+#[tokio::test]
+async fn folder_for_a_mount_stays_empty_and_old_files_are_uploaded_first() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"A")), ("disk:/b.txt", Some(b"B"))]).await;
+    h.download("disk:/a.txt").await;
+    let folder = folder(&h).with_mount(true);
+    // Files from the time before the mount.
+    assert!(!folder.belongs_to_mount(&h.engine).await.unwrap());
+    folder.prepare_for_mount(&h.engine).await.unwrap_err();
+    std::fs::write(h.local("new.txt"), b"new").unwrap();
+    h.settle().await;
+    folder.in_sync.store(true, Ordering::SeqCst);
+    h.watcher = None;
+    folder.prepare_for_mount(&h.engine).await.unwrap();
+    assert!(folder.belongs_to_mount(&h.engine).await.unwrap());
+    let expected = [
+        file("disk:/a.txt", b"A"),
+        file("disk:/b.txt", b"B"),
+        file("disk:/new.txt", b"new"),
+    ];
+    assert_eq!(h.remote(), expected);
+
+    // Without the mount the folder does not fill up with empty files, however
+    // long that takes, and an empty folder does not mean deleted files.
+    h.engine.set_sync_meta(MOUNT_KEY, "0").await.unwrap();
+    assert!(folder.belongs_to_mount(&h.engine).await.unwrap());
+    folder.prepare_for_mount(&h.engine).await.unwrap();
+    let leftovers = h.engine.list_tree("disk:/").await.unwrap();
+    assert!(leftovers.iter().all(|entry| entry.local.is_none()));
+    assert_eq!(h.remote(), expected);
+}
+
+#[tokio::test]
+async fn files_of_the_previous_account_are_kept_when_there_is_a_mount() {
+    let h = start_with_account(&[("disk:/D", None), ("disk:/D/a.txt", Some(b"A"))]).await;
+    h.engine.enqueue_download("disk:/D/a.txt").await.unwrap();
+    h.work().await;
+    let folder = folder(&h).with_mount(true);
+    std::fs::remove_dir_all(h.local("D")).unwrap();
+    h.engine.sign_out().await;
+    let staged = h.cache.path().join("staged");
+    std::fs::write(&staged, b"edited").unwrap();
+    h.engine
+        .commit_file("disk:/D/a.txt", &staged, None)
+        .await
+        .unwrap();
+    h.disk.0.lock().unwrap().entries.clear();
+    h.disk.0.lock().unwrap().put("disk:/other.txt", Some(b"o"));
+    sign_in(&h, "2").await;
+
+    let staging = h.cache.path().join(FUSE_STAGING_DIR);
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("1-1"), b"open").unwrap();
+    folder.switch_account(&h.engine).await.unwrap_err();
+    std::fs::remove_dir_all(&staging).unwrap();
+
+    let kept = folder.switch_account(&h.engine).await.unwrap();
+    assert_eq!(std::fs::read(kept.join("D/a.txt")).unwrap(), b"edited");
+    h.poll().await;
+    h.work().await;
+    assert_eq!(h.remote(), [file("disk:/other.txt", b"o")]);
+    std::fs::remove_dir_all(kept).unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_update_of_an_own_file_does_not_empty_it() {
+    let mut h = Harness::start(&[]).await;
+    std::fs::write(h.local("a.txt"), b"v1").unwrap();
+    h.settle().await;
+    h.disk
+        .0
+        .lock()
+        .unwrap()
+        .put("disk:/a.txt", Some(b"version 2"));
+    h.poll().await;
+    // The daemon stops during the download.
+    let op = h.index.dequeue_op().await.unwrap();
+    h.index.complete_op(&op.unwrap()).await.unwrap();
+    h.engine.recover_after_restart().await.unwrap();
+    h.settle().await;
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"version 2");
 }

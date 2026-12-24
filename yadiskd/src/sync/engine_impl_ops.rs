@@ -22,7 +22,7 @@ impl SyncEngine {
                         .set_state_with_meta(
                             descendant.id,
                             FileState::Cached,
-                            true,
+                            None,
                             None,
                             StateMeta {
                                 retry_at: None,
@@ -41,7 +41,7 @@ impl SyncEngine {
                 let should_enqueue =
                     !matches!(&current_state, FileState::Cached | FileState::Syncing);
                 self.index
-                    .set_state(descendant.id, current_state, true, None)
+                    .set_state(descendant.id, current_state, None, None)
                     .await?;
                 if should_enqueue {
                     self.enqueue_download(&descendant.path).await?;
@@ -92,7 +92,7 @@ impl SyncEngine {
                 } else {
                     FileState::CloudOnly
                 };
-                self.index.set_state(item.id, state, true, None).await?;
+                self.index.set_state(item.id, state, None, None).await?;
                 return Ok(());
             }
             Err(err) => return Err(err.into()),
@@ -109,7 +109,7 @@ impl SyncEngine {
             .set_state_with_meta(
                 item.id,
                 FileState::Cached,
-                true,
+                None,
                 None,
                 StateMeta {
                     retry_at: None,
@@ -326,7 +326,7 @@ impl SyncEngine {
             .set_state_with_meta(
                 item.id,
                 FileState::Cached,
-                true,
+                None,
                 None,
                 StateMeta {
                     retry_at: None,
@@ -366,7 +366,7 @@ impl SyncEngine {
                     .set_state_with_meta(
                         item.id,
                         FileState::Cached,
-                        true,
+                        None,
                         None,
                         StateMeta {
                             dirty: true,
@@ -500,7 +500,7 @@ impl SyncEngine {
             .set_state_with_meta(
                 item.id,
                 FileState::Cached,
-                true,
+                None,
                 None,
                 StateMeta {
                     retry_at: None,
