@@ -1,7 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use ksni::blocking::TrayMethods;
+use ksni::TrayMethods;
 use tokio::sync::mpsc;
 use yadisk_integrations::i18n::{product_name, sync_with_saved_language, tr};
 use yadisk_integrations::ids::{APP_ID_GTK, DBUS_NAME_SYNC};
@@ -25,27 +25,16 @@ impl TraySyncState {
     }
 }
 
-pub struct TrayController {
-    tx: std::sync::mpsc::Sender<TraySyncState>,
-}
-
-impl TrayController {
-    pub fn update(&self, state: TraySyncState) {
-        let _ = self.tx.send(state);
-    }
-}
-
-pub fn start_status_tray(
+/// Shows the tray icon and keeps it up to date until the sender is dropped.
+pub async fn run_status_tray(
     quit_tx: mpsc::UnboundedSender<()>,
-) -> anyhow::Result<Option<TrayController>> {
+    mut states: mpsc::UnboundedReceiver<TraySyncState>,
+) -> anyhow::Result<()> {
     if read_bool_env("YADISK_DISABLE_STATUS_TRAY", false) {
-        return Ok(None);
+        return Ok(());
     }
 
-    let icon_dir = status_icon_dir().context("failed to resolve tray icon directory")?;
-    if !icon_dir.exists() {
-        anyhow::bail!("tray icon directory does not exist: {}", icon_dir.display());
-    }
+    let icon_dir = status_icon_dir().context("failed to prepare tray icons")?;
     let icon_theme_path = icon_dir.to_string_lossy().to_string();
 
     let tray = YadiskTray {
@@ -53,20 +42,12 @@ pub fn start_status_tray(
         icon_theme_path,
         quit_tx,
     };
-    let handle = tray.spawn()?;
-
-    let (tx, rx) = std::sync::mpsc::channel::<TraySyncState>();
-    std::thread::Builder::new()
-        .name("yadisk-status-tray-updates".to_string())
-        .spawn(move || {
-            while let Ok(state) = rx.recv() {
-                let _ = handle.update(|tray| {
-                    tray.state = state;
-                });
-            }
-        })?;
-
-    Ok(Some(TrayController { tx }))
+    // The desktop may start its tray later than the daemon, or restart it.
+    let handle = tray.assume_sni_available(true).spawn().await?;
+    while let Some(state) = states.recv().await {
+        handle.update(|tray| tray.state = state).await;
+    }
+    Ok(())
 }
 
 fn status_icon_dir() -> anyhow::Result<PathBuf> {
@@ -79,16 +60,38 @@ fn status_icon_dir() -> anyhow::Result<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        let candidate = exe_dir
-            .join("../share/yadiskd/icons/status")
-            .canonicalize()
-            .unwrap_or_else(|_| exe_dir.join("../share/yadiskd/icons/status"));
-        if candidate.exists() {
+        let candidate = exe_dir.join("../share/yadiskd/icons/status");
+        if candidate.is_dir() {
             return Ok(candidate);
         }
     }
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("yadisk-gtk/tray-icons");
+    write_status_icons(&dir)?;
+    Ok(dir)
+}
 
-    Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/status"))
+/// The tray needs files, so the built-in icons are unpacked.
+fn write_status_icons(dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for (state, icon) in [
+        (
+            TraySyncState::Normal,
+            include_str!("../assets/status/normal.svg"),
+        ),
+        (
+            TraySyncState::Syncing,
+            include_str!("../assets/status/syncing.svg"),
+        ),
+        (
+            TraySyncState::Error,
+            include_str!("../assets/status/error.svg"),
+        ),
+    ] {
+        std::fs::write(dir.join(format!("{}.svg", state.icon_name())), icon)?;
+    }
+    Ok(())
 }
 
 fn read_bool_env(name: &str, default: bool) -> bool {
@@ -134,7 +137,7 @@ impl ksni::Tray for YadiskTray {
             StandardItem {
                 label: tr("Open Yandex Disk"),
                 activate: Box::new(|_tray: &mut Self| {
-                    launch_ui_from_tray();
+                    std::thread::spawn(launch_ui_from_tray);
                 }),
                 ..Default::default()
             }
@@ -267,6 +270,16 @@ mod tests {
         assert_eq!(TraySyncState::Normal.icon_name(), "normal");
         assert_eq!(TraySyncState::Syncing.icon_name(), "syncing");
         assert_eq!(TraySyncState::Error.icon_name(), "error");
+    }
+
+    #[test]
+    fn built_in_icons_are_unpacked() {
+        let dir = tempfile::tempdir().unwrap();
+        write_status_icons(dir.path()).unwrap();
+        for name in ["normal", "syncing", "error"] {
+            let icon = std::fs::read_to_string(dir.path().join(format!("{name}.svg"))).unwrap();
+            assert!(icon.contains("<svg"));
+        }
     }
 
     #[test]

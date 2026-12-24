@@ -550,3 +550,15 @@ msgstr ""
 
 msgid "Your version was saved as {name}"
 msgstr ""
+
+msgid "Action failed"
+msgstr ""
+
+msgid "yadiskd is not installed. Install the package or run packaging/host/install-app.sh."
+msgstr ""
+
+msgid "The components are built from source, which was not found. Use Guided Install instead."
+msgstr ""
+
+msgid "Retry Sync"
+msgstr ""

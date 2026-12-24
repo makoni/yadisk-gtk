@@ -30,7 +30,7 @@ url = "2.5"
 zbus = { version = "5.15.0", default-features = false, features = ["tokio"] }
 yadisk-core = { path = "../yadisk-core" }
 yadisk-integrations = { path = "../yadisk-integrations" }
-ksni = { version = "0.3.4", features = ["blocking"] }
+ksni = "0.3.4"
 trash = "5"
 
 [dev-dependencies]

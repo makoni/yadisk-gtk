@@ -62,6 +62,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Format
 cargo fmt --all
 
+# Install the daemon and the app for the current user, or update them
+bash packaging/host/install-app.sh
+
 # Run daemon with token
 YADISK_TOKEN=<your_token> cargo run -p yadiskd
 
@@ -120,13 +123,14 @@ cargo run -p yadisk-ui -- --tab-diagnostics
 
 ### GNOME status tray icon (indicator)
 
-`yadiskd` now starts a status tray indicator (StatusNotifier/AppIndicator) with one menu action: `Quit`.
+`yadiskd` now starts a status tray indicator (StatusNotifier/AppIndicator).
+GNOME shows it only with an extension such as AppIndicator Support. The same status is on the Sync page of the app.
 
 - states:
   - `normal` → everything synchronized
   - `syncing` → sync in progress
   - `error` → sync failed
-- icons are loaded from `yadiskd/assets/status/` (`normal.svg`, `syncing.svg`, `error.svg`)
+- icons from `yadiskd/assets/status/` are built into the daemon
 
 Optional env:
 

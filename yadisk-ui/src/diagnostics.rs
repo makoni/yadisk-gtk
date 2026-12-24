@@ -5,9 +5,9 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::control_client::ControlSnapshot;
-use crate::integration_control::IntegrationStatus;
 use crate::service_control::ServiceStatus;
 use crate::settings::SettingsSnapshot;
+use yadisk_integrations::components::IntegrationStatus;
 
 const SUPPORT_BUNDLE_PREFIX: &str = "yadisk-support";
 

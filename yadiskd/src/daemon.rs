@@ -24,7 +24,7 @@ use crate::sync::engine::{AuthStatus, EngineError, SyncEngine};
 use crate::sync::index::{FileState, IndexStore, ItemType, LocalFile, TreeEntry};
 use crate::sync::local_watcher::{LocalEvent, start_notify_watcher};
 use crate::token_provider::{TokenProvider, TokenProviderError};
-use crate::tray::{TraySyncState, start_status_tray};
+use crate::tray::{TraySyncState, run_status_tray};
 use yadisk_integrations::preferences::{load_ui_preferences, resolve_effective_language};
 
 pub(crate) const DEFAULT_SYNC_DIR_NAME: &str = "Yandex Disk";
@@ -185,21 +185,12 @@ impl DaemonRuntime {
             .context("failed to start D-Bus object server")?;
 
         let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<()>();
-        let (tray_state_tx, mut tray_state_rx) = mpsc::unbounded_channel::<TraySyncState>();
+        let (tray_state_tx, tray_state_rx) = mpsc::unbounded_channel::<TraySyncState>();
         let shutdown = CancellationToken::new();
-        let tray_controller = match start_status_tray(quit_tx.clone()) {
-            Ok(controller) => controller,
-            Err(err) => {
-                eprintln!("[yadiskd] warning: failed to start status tray: {err}");
-                None
+        let tray_handle = tokio::spawn(async move {
+            if let Err(err) = run_status_tray(quit_tx, tray_state_rx).await {
+                eprintln!("[yadiskd] warning: failed to start status tray: {err:#}");
             }
-        };
-        let tray_handle = tray_controller.map(|controller| {
-            tokio::spawn(async move {
-                while let Some(state) = tray_state_rx.recv().await {
-                    controller.update(state);
-                }
-            })
         });
         let _ = tray_state_tx.send(TraySyncState::Normal);
         let local_events_enabled = Arc::new(AtomicBool::new(false));
@@ -793,14 +784,14 @@ impl DaemonRuntime {
             _ = terminate.recv() => {
                 eprintln!("[yadiskd] stopping on SIGTERM");
             }
-            _ = quit_rx.recv() => {
+            // Closed without a message if there is no tray.
+            Some(()) = quit_rx.recv() => {
                 eprintln!("[yadiskd] quit requested from status tray");
             }
         }
 
         shutdown.cancel();
         self.engine.cancel_all_transfers();
-        drop(quit_tx);
         drop(tray_state_tx);
 
         shutdown_task("cloud", cloud_handle).await;
@@ -818,9 +809,7 @@ impl DaemonRuntime {
         if let Some(handle) = local_handle {
             shutdown_task("local-events", handle).await;
         }
-        if let Some(handle) = tray_handle {
-            shutdown_task("tray", handle).await;
-        }
+        shutdown_task("tray", tray_handle).await;
 
         Ok(())
     }

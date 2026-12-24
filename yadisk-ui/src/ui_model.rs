@@ -1,8 +1,8 @@
 use crate::control_client::{ControlClient, ControlSnapshot};
-use crate::integration_control::{IntegrationStatus, detect_integration_status};
 use crate::service_control::{ServiceStatus, query_daemon_service_status};
 use crate::settings::{SettingsSnapshot, read_settings_snapshot};
 use keyring_core::{Entry, Error as KeyringError};
+use yadisk_integrations::components::IntegrationStatus;
 use yadisk_integrations::i18n::tr;
 use yadisk_integrations::ids::KEYRING_SERVICE;
 
@@ -41,7 +41,7 @@ impl UiModel {
             .ok()
             .and_then(|dbus| dbus.get_statuses().ok());
         let service = query_daemon_service_status().ok();
-        let integrations = detect_integration_status();
+        let integrations = IntegrationStatus::detect();
         let settings = read_settings_snapshot();
 
         let (auth_status, auth_summary) =

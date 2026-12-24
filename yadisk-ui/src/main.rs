@@ -12,15 +12,14 @@ use std::io::Write;
 
 use control_client::ControlClient;
 use diagnostics::print_diagnostics_report;
-use integration_control::{
-    detect_integration_status, guided_install_instructions, run_auto_install,
-};
+use integration_control::{guided_install_instructions, run_auto_install};
 use service_control::{
     ServiceAction, auto_import_oauth_credentials, configure_oauth_credentials,
     oauth_credentials_configured, run_service_action,
 };
 use settings::read_settings_snapshot;
 use ui_model::{UiModel, UiStatus};
+use yadisk_integrations::components::IntegrationStatus;
 use yadisk_integrations::i18n;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,17 +146,10 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let client = ControlClient::connect().ok();
     match mode {
-        CliMode::StartAuth => start_auth_via_control(client.as_ref())?,
-        CliMode::CancelAuth => client
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("yadiskd D-Bus service is not available"))?
-            .cancel_auth()?,
-        CliMode::Logout => client
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("yadiskd D-Bus service is not available"))?
-            .logout()?,
+        CliMode::StartAuth => start_auth_via_control()?,
+        CliMode::CancelAuth => ControlClient::connect()?.cancel_auth()?,
+        CliMode::Logout => ControlClient::connect_or_start()?.logout()?,
         CliMode::StartDaemon
         | CliMode::StopDaemon
         | CliMode::RestartDaemon
@@ -177,7 +169,7 @@ fn main() -> anyhow::Result<()> {
         | CliMode::GtkDiagnostics => unreachable!("gtk mode returns early"),
         CliMode::Help => unreachable!("help mode returns early"),
     }
-    let integration_status = detect_integration_status();
+    let integration_status = IntegrationStatus::detect();
     let settings_snapshot = read_settings_snapshot();
     let model = UiModel::collect();
     if mode == CliMode::CheckIntegrations {
@@ -204,15 +196,15 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn start_auth_via_control(client: Option<&ControlClient>) -> anyhow::Result<()> {
-    let url = match start_auth_request(client) {
+fn start_auth_via_control() -> anyhow::Result<()> {
+    let url = match ControlClient::start_auth_with_retry() {
         Ok(url) => url,
         Err(err) => {
             if !oauth_credentials_configured() && auto_import_oauth_credentials()? {
-                start_auth_request(None)?
+                ControlClient::start_auth_with_retry()?
             } else if auth_env_missing_error(&err.to_string()) || !oauth_credentials_configured() {
                 configure_oauth_credentials_from_stdin()?;
-                start_auth_request(None)?
+                ControlClient::start_auth_with_retry()?
             } else {
                 return Err(err);
             }
@@ -223,7 +215,7 @@ fn start_auth_via_control(client: Option<&ControlClient>) -> anyhow::Result<()> 
     std::io::stdout().flush()?;
     let mut input = String::new();
     std::io::stdin().read_line(&mut input)?;
-    submit_auth_code_request(input.trim())?;
+    ControlClient::connect_or_start()?.submit_auth_code(input.trim())?;
     run_post_auth_steps_cli();
     Ok(())
 }
@@ -248,50 +240,11 @@ fn configure_oauth_credentials_from_stdin() -> anyhow::Result<()> {
     configure_oauth_credentials(client_id.trim(), client_secret.trim())
 }
 
-fn start_auth_request(client: Option<&ControlClient>) -> anyhow::Result<String> {
-    if let Some(client) = client
-        && let Ok(url) = client.start_auth()
-    {
-        return Ok(url);
-    }
-    if client.is_none() {
-        run_service_action(ServiceAction::Start)?;
-    }
-    let connected = ControlClient::connect()
-        .map_err(|err| anyhow::anyhow!("yadiskd D-Bus service is not available: {err}"))?;
-    match connected.start_auth() {
-        Ok(url) => Ok(url),
-        Err(first_err) => {
-            run_service_action(ServiceAction::Restart)?;
-            let retry_client = ControlClient::connect().map_err(|err| {
-                anyhow::anyhow!("yadiskd D-Bus service is not available after restart: {err}")
-            })?;
-            retry_client.start_auth().map_err(|retry_err| {
-                anyhow::anyhow!(
-                    "StartAuth failed: {first_err}; retry after daemon restart failed: {retry_err}"
-                )
-            })
-        }
-    }
-}
-
-fn submit_auth_code_request(code: &str) -> anyhow::Result<()> {
-    if let Ok(client) = ControlClient::connect() {
-        return client.submit_auth_code(code);
-    }
-    run_service_action(ServiceAction::Start)?;
-    let client = ControlClient::connect()
-        .map_err(|err| anyhow::anyhow!("yadiskd D-Bus service is not available: {err}"))?;
-    client.submit_auth_code(code)
-}
-
 fn run_post_auth_steps_cli() {
     println!("Post-auth setup:");
-    match run_service_action(ServiceAction::Restart)
-        .or_else(|_| run_service_action(ServiceAction::Start))
-    {
-        Ok(()) => println!("- Daemon: restarted with updated credentials"),
-        Err(err) => eprintln!("- Daemon: failed to restart ({err})"),
+    match run_service_action(ServiceAction::Start) {
+        Ok(()) => println!("- Daemon: running"),
+        Err(err) => eprintln!("- Daemon: failed to start ({err})"),
     }
     match run_service_action(ServiceAction::EnableAutostart) {
         Ok(()) => println!("- Autostart: enabled"),
