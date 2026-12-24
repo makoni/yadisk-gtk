@@ -1,5 +1,4 @@
     use super::*;
-    use sqlx::SqlitePool;
     use std::sync::Arc;
     use std::path::Path;
     use tempfile::tempdir;
@@ -12,7 +11,7 @@
 
     async fn make_engine(server: &MockServer, cache_root: &Path) -> SyncEngine {
         let client = YadiskClient::with_base_url(&server.uri(), "test-token").unwrap();
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::sync::index::memory_pool().await;
         let store = IndexStore::from_pool(pool);
         store.init().await.unwrap();
         SyncEngine::new(client, store, cache_root.to_path_buf())
@@ -37,7 +36,7 @@
             },
             Some(oauth_client),
         )));
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::sync::index::memory_pool().await;
         let store = IndexStore::from_pool(pool);
         store.init().await.unwrap();
         let engine = SyncEngine::new(client, store, cache_root.to_path_buf())

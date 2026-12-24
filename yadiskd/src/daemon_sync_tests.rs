@@ -1167,3 +1167,43 @@ fn passes_follow_changes_and_long_listings_are_rare() {
     let pause = |seconds| pause_after_listing(configured, Duration::from_secs(seconds)).as_secs();
     assert_eq!((pause(0), pause(10), pause(3600)), (15, 90, 600));
 }
+
+#[tokio::test]
+async fn saving_again_while_an_upload_finishes_is_not_a_conflict() {
+    let h = Harness::start(&[("disk:/a.txt", Some(b"v1"))]).await;
+    let staged = h.cache.path().join("staged");
+    std::fs::write(&staged, b"v2").unwrap();
+    h.engine
+        .commit_file("disk:/a.txt", &staged, None)
+        .await
+        .unwrap();
+    let base = format!("{:x}", md5::compute(b"v1"));
+    let item = h.index.get_item_by_path("disk:/a.txt").await.unwrap();
+    h.index
+        .set_synced_version(item.unwrap().id, Some(&base), None)
+        .await
+        .unwrap();
+
+    // The server stores a request before its answer arrives.
+    h.disk.0.lock().unwrap().delay = Duration::from_millis(300);
+    let save_again = async {
+        while h.disk.0.lock().unwrap().entries["disk:/a.txt"].content != Some(b"v2".to_vec()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        std::fs::write(&staged, b"v3").unwrap();
+        h.engine
+            .commit_file("disk:/a.txt", &staged, None)
+            .await
+            .unwrap();
+    };
+    let (uploaded, ()) = tokio::join!(h.engine.run_once(), save_again);
+    uploaded.unwrap();
+    h.disk.0.lock().unwrap().delay = Duration::ZERO;
+    while h.engine.run_once().await.unwrap() {}
+
+    assert_eq!(
+        h.remote(),
+        [("disk:/a.txt".to_string(), Some(b"v3".to_vec()))]
+    );
+    assert!(h.engine.list_conflicts().await.unwrap().is_empty());
+}
