@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
+use yadisk_integrations::components::is_flatpak;
 
 const DEFAULT_SYNC_DIR_NAME: &str = "Yandex Disk";
 const DEFAULT_REMOTE_ROOT: &str = "disk:/";
@@ -50,6 +51,9 @@ pub fn read_settings_snapshot() -> SettingsSnapshot {
 }
 
 fn detect_autostart_state() -> String {
+    if is_flatpak() {
+        return crate::flatpak::autostart_state().to_string();
+    }
     let output = Command::new("systemctl")
         .args(["--user", "is-enabled", "yadiskd.service"])
         .output();

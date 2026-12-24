@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result};
-use yadisk_integrations::components::find_program;
+use yadisk_integrations::components::{find_program, is_flatpak};
 use yadisk_integrations::i18n::tr;
 
 use crate::integration_control::source_root;
@@ -47,6 +47,12 @@ impl ServiceStatus {
 }
 
 pub fn query_daemon_service_status() -> Result<ServiceStatus> {
+    if is_flatpak() {
+        let running = crate::flatpak::is_daemon_running()?;
+        return Ok(ServiceStatus {
+            state: if running { "active" } else { "inactive" }.to_string(),
+        });
+    }
     let output = Command::new("systemctl")
         .args(["--user", "is-active", USER_SERVICE_NAME])
         .output()
@@ -61,6 +67,9 @@ pub fn query_daemon_service_status() -> Result<ServiceStatus> {
 }
 
 pub fn run_service_action(action: ServiceAction) -> Result<()> {
+    if is_flatpak() {
+        return crate::flatpak::run_action(action);
+    }
     if matches!(
         action,
         ServiceAction::Start | ServiceAction::Restart | ServiceAction::EnableAutostart
@@ -71,6 +80,10 @@ pub fn run_service_action(action: ServiceAction) -> Result<()> {
 }
 
 pub fn recent_daemon_journal(limit: usize) -> Result<String> {
+    anyhow::ensure!(
+        !is_flatpak(),
+        "the journal cannot be read from the Flatpak sandbox"
+    );
     let limit = limit.max(1).to_string();
     let output = Command::new("journalctl")
         .args([

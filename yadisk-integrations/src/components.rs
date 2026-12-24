@@ -11,6 +11,17 @@ pub const FUSE_UNIT_NAME: &str = "yadisk-fuse.service";
 pub const EMBLEM_DIR: &str = "icons/hicolor/scalable/emblems";
 const EMBLEM_NAME: &str = "cloud-outline-thin-symbolic.svg";
 
+/// Whether this process runs in a Flatpak sandbox.
+pub fn is_flatpak() -> bool {
+    Path::new("/.flatpak-info").exists()
+}
+
+pub fn flatpak_note() -> String {
+    tr(
+        "The Flatpak version cannot install components into Files. Use the deb, rpm or Arch Linux package for them.",
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrationStatus {
     pub nautilus_extension_installed: bool,
@@ -55,6 +66,9 @@ impl IntegrationStatus {
     }
 
     pub fn summary_message(&self) -> String {
+        if is_flatpak() {
+            return flatpak_note();
+        }
         let missing: Vec<_> = self
             .missing()
             .into_iter()

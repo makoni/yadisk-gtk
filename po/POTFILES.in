@@ -7,3 +7,4 @@ yadiskd/src/daemon_helpers.rs
 yadisk-integrations/src/components.rs
 yadisk-ui/src/service_control.rs
 yadiskd/src/cloud_provider.rs
+yadisk-ui/src/flatpak.rs

@@ -24,6 +24,7 @@ use crate::service_control::{
     run_service_action,
 };
 use crate::ui_model::UiModel;
+use yadisk_integrations::components::is_flatpak;
 
 const ACTION_AUTH_START: &str = "action-auth-start";
 const ACTION_AUTH_CANCEL: &str = "action-auth-cancel";
@@ -353,13 +354,18 @@ fn build_pages(
     integration_actions.append(&btn_auto);
     integrations_card.append(&integration_actions);
     integrations_content.append(&integrations_card);
-    integrations_content.append(&note_card(
+    let recommendation = note_card(
         "Recommendation",
         "Use Guided Install by default to follow safe host setup steps without elevated automatic actions.",
-    ));
+    );
+    recommendation.set_visible(!is_flatpak());
+    integrations_content.append(&recommendation);
     let integration_remove_row = action_row();
     let btn_remove = gtk4::Button::with_label(tr("Remove integrations").as_str());
     btn_remove.set_widget_name(ACTION_INTEGRATIONS_REMOVE);
+    for button in [&btn_guided, &btn_auto, &btn_remove] {
+        button.set_visible(!is_flatpak());
+    }
     btn_remove.add_css_class("destructive-action");
     integration_remove_row.append(&btn_remove);
     integrations_content.append(&integration_remove_row);

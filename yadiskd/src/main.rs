@@ -50,6 +50,10 @@ async fn logout_running_daemon() -> anyhow::Result<bool> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
+    // systemd reads this file as well, but nobody does it in Flatpak.
+    if let Some(dir) = dirs::config_dir() {
+        dotenvy::from_path(dir.join("yadisk-gtk/oauth.env")).ok();
+    }
     match parse_cli_mode(std::env::args())? {
         CliMode::Logout => {
             // A running daemon must stop using the token as well.
