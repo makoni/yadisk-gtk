@@ -60,6 +60,8 @@ async fn sync_root_identity_changes_after_recreate() {
     let sync_root = temp.path().join("sync");
     tokio::fs::create_dir_all(&sync_root).await.unwrap();
     let first = sync_root_identity(&sync_root).await.unwrap();
+    // Creation time has the resolution of a kernel tick.
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     tokio::fs::remove_dir_all(&sync_root).await.unwrap();
     tokio::fs::create_dir_all(&sync_root).await.unwrap();
@@ -70,11 +72,23 @@ async fn sync_root_identity_changes_after_recreate() {
 
 #[test]
 fn refresh_is_requested_when_sync_root_is_restored_or_replaced() {
-    let current = Some(SyncRootIdentity { dev: 1, ino: 2 });
-    let replaced = Some(SyncRootIdentity { dev: 1, ino: 3 });
+    let identity = |ino, created_secs| {
+        Some(SyncRootIdentity {
+            dev: 1,
+            ino,
+            created: Some(std::time::UNIX_EPOCH + Duration::from_secs(created_secs)),
+        })
+    };
+    let current = identity(2, 10);
+    let replaced = identity(3, 10);
+    let replaced_with_same_inode = identity(2, 20);
 
     assert!(should_refresh_materialized_sync_root(None, current));
     assert!(should_refresh_materialized_sync_root(current, replaced));
+    assert!(should_refresh_materialized_sync_root(
+        current,
+        replaced_with_same_inode
+    ));
     assert!(!should_refresh_materialized_sync_root(current, current));
     assert!(!should_refresh_materialized_sync_root(current, None));
 }
