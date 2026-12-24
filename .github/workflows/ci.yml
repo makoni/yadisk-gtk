@@ -71,7 +71,7 @@ jobs:
         env:
           FLATPAK_ID: me.spaceinbox.yadisk.Gtk
           YADISK_ENABLE_SECRET_PORTAL: "1"
-        run: cargo test -p yadiskd --locked storage
+        run: cargo test --workspace --all-features --locked storage
       - name: Check Nautilus extension entry points
         run: |
           symbols="$(nm -D --defined-only target/debug/libyadisk_nautilus.so)"
