@@ -207,6 +207,9 @@ async fn create_local_file(
             fill_local_file(engine, &cache_path, local_path, None, &entry).await?;
             return Ok(());
         }
+        if !entry.dirty && matches!(entry.state, Some(FileState::Cached)) {
+            engine.mark_content_lost(path).await?;
+        }
     }
     match tokio::fs::OpenOptions::new()
         .create_new(true)
@@ -325,6 +328,8 @@ async fn update_local_file(
         let cache_path = crate::sync::paths::cache_path_for(cache_root, &path)?;
         if tokio::fs::try_exists(&cache_path).await? {
             fill_local_file(engine, &cache_path, local_path, Some(&meta), &entry).await?;
+        } else if entry.local.as_ref().is_some_and(|local| local.hash.is_none()) {
+            engine.mark_content_lost(&path).await?;
         }
         return Ok(());
     }

@@ -851,6 +851,30 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Records that a downloaded file exists neither in the folder nor in the
+    /// cache any more, for example after the cache was cleaned.
+    pub async fn mark_content_lost(&self, path: &str) -> Result<(), EngineError> {
+        let _structure = self.quiesce_paths(&[path]).await;
+        let Some(entry) = self.index.get_tree_entry(path).await? else {
+            return Ok(());
+        };
+        if entry.dirty || entry.state != Some(FileState::Cached) {
+            return Ok(());
+        }
+        let pinned = self
+            .index
+            .get_state(entry.item.id)
+            .await?
+            .is_some_and(|state| state.pinned);
+        self.index
+            .set_state(entry.item.id, FileState::CloudOnly, pinned, None)
+            .await?;
+        Ok(self
+            .index
+            .set_synced_version(entry.item.id, None, None)
+            .await?)
+    }
+
     /// Makes the next upload treat the local content as unrelated to the remote
     /// version, so that neither can replace the other.
     pub async fn forget_synced_version(&self, path: &str) -> Result<(), EngineError> {

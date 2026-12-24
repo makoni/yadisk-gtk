@@ -1025,3 +1025,24 @@ async fn folder_being_deleted_does_not_come_back() {
     assert!(h.remote().is_empty());
     assert!(!h.local("Docs").exists());
 }
+
+#[tokio::test]
+async fn file_lost_together_with_its_cache_is_downloaded_again() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"A")), ("disk:/b.txt", Some(b"B"))]).await;
+    h.download("disk:/a.txt").await;
+    h.download("disk:/b.txt").await;
+    sqlx::query("DELETE FROM local_files")
+        .execute(h.index.pool())
+        .await
+        .unwrap();
+    h.while_stopped(|h| {
+        std::fs::remove_dir_all(h.cache.path().join("disk:")).unwrap();
+        std::fs::remove_file(h.local("a.txt")).unwrap();
+    })
+    .await;
+    h.settle().await;
+    assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"A");
+    assert_eq!(std::fs::read(h.local("b.txt")).unwrap(), b"B");
+    assert_eq!(h.remote().len(), 2);
+    assert!(h.remote_trash().is_empty());
+}
