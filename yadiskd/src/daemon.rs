@@ -18,11 +18,11 @@ use zbus::connection::Builder as ConnectionBuilder;
 use zbus::object_server::SignalEmitter;
 
 use crate::dbus_api::{ControlDbusService, SyncDbusService};
-use crate::storage::TokenStorage;
-use crate::sync::engine::{EngineError, SyncEngine};
+use crate::storage::{OAuthState, StorageError, TokenStorage, TokenStore};
+use crate::sync::engine::{AuthStatus, EngineError, SyncEngine};
 use crate::sync::index::{FileState, IndexStore, ItemType, LocalFile, TreeEntry};
 use crate::sync::local_watcher::{LocalEvent, start_notify_watcher};
-use crate::token_provider::TokenProvider;
+use crate::token_provider::{TokenProvider, TokenProviderError};
 use crate::tray::{TraySyncState, start_status_tray};
 use yadisk_integrations::preferences::{load_ui_preferences, resolve_effective_language};
 
@@ -104,7 +104,6 @@ pub(crate) fn resolve_sync_root_path(value: Option<String>, home: &Path) -> Path
 pub struct DaemonRuntime {
     config: DaemonConfig,
     engine: Arc<SyncEngine>,
-    auth_ready: Arc<AtomicBool>,
 }
 
 impl DaemonRuntime {
@@ -116,30 +115,34 @@ impl DaemonRuntime {
             .await
             .with_context(|| format!("failed to create cache root at {:?}", config.cache_root))?;
 
-        let oauth_state = resolve_oauth_state().await?;
-        let auth_ready = Arc::new(AtomicBool::new(!oauth_state.access_token.trim().is_empty()));
-        let client = YadiskClient::new(oauth_state.access_token.clone())?;
-        let token_provider = Arc::new(AsyncMutex::new(TokenProvider::new(
-            oauth_state,
+        let mut token_provider = TokenProvider::new(
+            OAuthState::from_access_token(String::new()),
             oauth_client_from_env(),
-        )));
+        );
+        let auth_status = match load_saved_token().await {
+            SavedToken::Found(state, store) => {
+                token_provider.restore(state, store);
+                AuthStatus::SignedIn
+            }
+            SavedToken::Missing => AuthStatus::SignedOut,
+            SavedToken::Unavailable => AuthStatus::StorageUnavailable,
+        };
+        let client = YadiskClient::new(String::new())?;
+        let token_provider = Arc::new(AsyncMutex::new(token_provider));
         let index = IndexStore::new_default()
             .await
             .context("failed to initialize index store")?;
         let engine = Arc::new(
             SyncEngine::new(client, index, config.cache_root.clone())
-                .with_token_provider(token_provider),
+                .with_token_provider(token_provider)
+                .with_auth_status(auth_status),
         );
         engine
             .recover_after_restart()
             .await
             .context("failed to restore the operation queue")?;
 
-        Ok(Self {
-            config,
-            engine,
-            auth_ready,
-        })
+        Ok(Self { config, engine })
     }
 
     pub async fn run(self) -> anyhow::Result<()> {
@@ -152,7 +155,7 @@ impl DaemonRuntime {
             } else {
                 "disabled"
             },
-            if self.auth_ready.load(Ordering::SeqCst) {
+            if self.engine.has_token() {
                 "ready"
             } else {
                 "waiting_for_auth"
@@ -298,14 +301,13 @@ impl DaemonRuntime {
         let cloud_sync_error_cloud = Arc::clone(&cloud_sync_error);
         let cloud_space_low_cloud = Arc::clone(&cloud_space_low);
         let network_available_cloud = Arc::clone(&network_available);
-        let auth_ready_cloud = Arc::clone(&self.auth_ready);
         let shutdown_cloud = shutdown.child_token();
         let cloud_handle = tokio::spawn(async move {
             loop {
                 if shutdown_cloud.is_cancelled() {
                     break;
                 }
-                if !auth_ready_cloud.load(Ordering::SeqCst)
+                if !engine_for_cloud.has_token()
                     || !sync_root_available_cloud.load(Ordering::SeqCst)
                 {
                     if sleep_or_shutdown(&shutdown_cloud, cloud_poll_interval).await {
@@ -363,10 +365,14 @@ impl DaemonRuntime {
                 self.config.worker_interval,
                 Arc::clone(&sync_root_available),
                 Arc::clone(&network_available),
-                Arc::clone(&self.auth_ready),
                 shutdown.child_token(),
             )));
         }
+
+        let token_storage_handle = tokio::spawn(wait_for_token_storage(
+            Arc::clone(&self.engine),
+            shutdown.child_token(),
+        ));
 
         let engine_for_materialize = Arc::clone(&self.engine);
         let materialize_sync_root = self.config.sync_root.clone();
@@ -375,7 +381,6 @@ impl DaemonRuntime {
         let local_events_enabled_materialize = Arc::clone(&local_events_enabled);
         let sync_root_available_materialize = Arc::clone(&sync_root_available);
         let materialize_refresh_requested_materialize = Arc::clone(&materialize_refresh_requested);
-        let auth_ready_materialize = Arc::clone(&self.auth_ready);
         let shutdown_materialize = shutdown.child_token();
         let materialize_handle = tokio::spawn(async move {
             let mut initial_logged = false;
@@ -391,9 +396,12 @@ impl DaemonRuntime {
                     }
                     continue;
                 }
-                if !auth_ready_materialize.load(Ordering::SeqCst)
+                if !engine_for_materialize.has_token()
                     || !sync_root_available_materialize.load(Ordering::SeqCst)
                 {
+                    // Events are dropped meanwhile, so start over with a scan.
+                    initial_logged = false;
+                    history = MaterializeHistory::default();
                     local_events_enabled_materialize.store(false, Ordering::SeqCst);
                     if sleep_or_shutdown(&shutdown_materialize, Duration::from_secs(1)).await {
                         break;
@@ -803,6 +811,7 @@ impl DaemonRuntime {
         for handle in worker_handles {
             shutdown_task("worker", handle).await;
         }
+        shutdown_task("token storage", token_storage_handle).await;
         shutdown_task("materialize", materialize_handle).await;
         shutdown_task("storage", storage_handle).await;
         shutdown_task("eviction", eviction_handle).await;
@@ -835,25 +844,23 @@ async fn run_worker(
     idle_interval: Duration,
     sync_root_available: Arc<AtomicBool>,
     network_available: Arc<AtomicBool>,
-    auth_ready: Arc<AtomicBool>,
     shutdown: CancellationToken,
 ) {
     while !shutdown.is_cancelled() {
-        let pause =
-            if !auth_ready.load(Ordering::SeqCst) || !sync_root_available.load(Ordering::SeqCst) {
-                idle_interval
-            } else if !network_available.load(Ordering::SeqCst) {
-                Duration::from_secs(2)
-            } else {
-                match engine.run_once().await {
-                    Ok(true) => continue,
-                    Ok(false) => idle_interval,
-                    Err(err) => {
-                        eprintln!("[yadiskd] worker error: {err}");
-                        idle_interval
-                    }
+        let pause = if !engine.has_token() || !sync_root_available.load(Ordering::SeqCst) {
+            idle_interval
+        } else if !network_available.load(Ordering::SeqCst) {
+            Duration::from_secs(2)
+        } else {
+            match engine.run_once().await {
+                Ok(true) => continue,
+                Ok(false) => idle_interval,
+                Err(err) => {
+                    eprintln!("[yadiskd] worker error: {err}");
+                    idle_interval
                 }
-            };
+            }
+        };
         if sleep_or_shutdown(&shutdown, pause).await {
             break;
         }

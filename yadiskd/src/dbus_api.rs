@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::RwLock;
 use url::Url;
@@ -15,6 +17,7 @@ use yadisk_integrations::ids::{
 use zbus::{interface, object_server::SignalEmitter};
 
 use crate::storage::{OAuthState, TokenStorage};
+use crate::sync::engine::AuthStatus;
 use crate::sync::engine::EngineError;
 use crate::sync::engine::PathDisplayState;
 use crate::sync::engine::SyncEngine;
@@ -207,6 +210,7 @@ struct AuthSession {
     oauth_client: OAuthClient,
     authorize_url: String,
     redirect_uri: Option<String>,
+    code_verifier: String,
 }
 
 impl ControlDbusService {
@@ -250,6 +254,26 @@ impl ControlDbusService {
         }
     }
 
+    fn auth_status_tuple(status: AuthStatus) -> (String, String) {
+        let (state, message) = match status {
+            AuthStatus::SignedIn => ("authorized", "saved token found"),
+            AuthStatus::SignedOut => ("unauthorized", "token is missing"),
+            AuthStatus::Rejected => ("error", "token rejected"),
+            AuthStatus::StorageUnavailable => ("error", "token storage unavailable"),
+        };
+        (state.to_string(), message.to_string())
+    }
+
+    /// Leaves the sign-in dialog state and shows the real status again.
+    async fn finish_auth_session(&self, state: &str, message: &str) {
+        *self.auth_session.write().await = None;
+        if self.backend.is_some() {
+            *self.auth_override.write().await = None;
+        } else {
+            self.set_auth_override(state, message).await;
+        }
+    }
+
     async fn set_auth_override(&self, state: &str, message: &str) {
         let mut auth_override = self.auth_override.write().await;
         *auth_override = Some((state.to_string(), message.to_string()));
@@ -277,6 +301,7 @@ impl ControlDbusService {
     fn manual_authorize_url(
         client_id: &str,
         redirect_uri: Option<&str>,
+        code_challenge: &str,
     ) -> Result<String, zbus::fdo::Error> {
         let mut url = Url::parse("https://oauth.yandex.ru/authorize")
             .map_err(|err| zbus::fdo::Error::Failed(format!("oauth URL build failed: {err}")))?;
@@ -284,6 +309,8 @@ impl ControlDbusService {
             let mut query = url.query_pairs_mut();
             query.append_pair("response_type", "code");
             query.append_pair("client_id", client_id);
+            query.append_pair("code_challenge", code_challenge);
+            query.append_pair("code_challenge_method", "S256");
             if let Some(redirect_uri) = redirect_uri {
                 query.append_pair("redirect_uri", redirect_uri);
             }
@@ -297,13 +324,21 @@ impl ControlDbusService {
         client_id: &str,
     ) -> zbus::fdo::Result<String> {
         let redirect_uri = Self::oauth_redirect_uri_from_env();
-        let authorize_url = Self::manual_authorize_url(client_id, redirect_uri.as_deref())?;
+        // PKCE ties the code to this session. The `state` parameter would not
+        // help: the user copies only the code from the browser.
+        let code_verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+        let authorize_url = Self::manual_authorize_url(
+            client_id,
+            redirect_uri.as_deref(),
+            &code_challenge(&code_verifier),
+        )?;
         {
             let mut auth_session = self.auth_session.write().await;
             *auth_session = Some(AuthSession {
                 oauth_client,
                 authorize_url: authorize_url.clone(),
                 redirect_uri,
+                code_verifier,
             });
         }
         self.set_auth_override("pending", "waiting for verification code")
@@ -360,6 +395,10 @@ impl Default for ControlDbusService {
             integration_override: RwLock::new(None),
         }
     }
+}
+
+fn code_challenge(code_verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier))
 }
 
 fn nautilus_candidate_paths() -> Vec<PathBuf> {
@@ -551,14 +590,11 @@ impl ControlDbusService {
         if let Some(override_state) = self.auth_override.read().await.as_ref() {
             return Ok(override_state.clone());
         }
-        let storage = TokenStorage::new()
-            .await
-            .map_err(|err| zbus::fdo::Error::Failed(format!("token storage error: {err}")))?;
-        if storage.has_token() {
-            Ok(("authorized".to_string(), "saved token found".to_string()))
-        } else {
-            Ok(("unauthorized".to_string(), "token is missing".to_string()))
-        }
+        let status = self
+            .backend
+            .as_ref()
+            .map_or(AuthStatus::SignedOut, |engine| engine.auth_status());
+        Ok(Self::auth_status_tuple(status))
     }
 
     async fn get_integration_status(&self) -> zbus::fdo::Result<(String, String)> {
@@ -587,7 +623,11 @@ impl ControlDbusService {
         })?;
         let token = match auth_session
             .oauth_client
-            .exchange_code(code, auth_session.redirect_uri.as_deref())
+            .exchange_code(
+                code,
+                auth_session.redirect_uri.as_deref(),
+                Some(&auth_session.code_verifier),
+            )
             .await
         {
             Ok(token) => token,
@@ -602,41 +642,40 @@ impl ControlDbusService {
         let storage = TokenStorage::new()
             .await
             .map_err(|err| zbus::fdo::Error::Failed(format!("token storage error: {err}")))?;
-        storage
-            .save_oauth_state(&OAuthState::from_oauth_token(&token))
-            .map_err(|err| zbus::fdo::Error::Failed(format!("failed to save token: {err}")))?;
-        {
-            let mut auth_session = self.auth_session.write().await;
-            *auth_session = None;
-        }
-        self.set_auth_override("authorized", "token saved").await;
+        let state = OAuthState::from_oauth_token(&token);
+        let saved = match &self.backend {
+            Some(engine) => engine
+                .sign_in(state, Arc::new(storage))
+                .await
+                .map_err(|err| err.to_string()),
+            None => storage
+                .save_oauth_state(&state)
+                .map_err(|err| err.to_string()),
+        };
+        saved.map_err(|err| zbus::fdo::Error::Failed(format!("failed to save token: {err}")))?;
+        self.finish_auth_session("authorized", "token saved").await;
         Ok(())
     }
 
     async fn cancel_auth(&self) -> zbus::fdo::Result<()> {
-        {
-            let mut auth_session = self.auth_session.write().await;
-            *auth_session = None;
-        }
-        self.set_auth_override("cancelled", "auth request cancelled")
+        self.finish_auth_session("cancelled", "auth request cancelled")
             .await;
         Ok(())
     }
 
     async fn logout(&self) -> zbus::fdo::Result<()> {
+        // First of all stop using the token, even if the saved copy stays.
+        if let Some(engine) = &self.backend {
+            engine.sign_out().await;
+        }
+        self.finish_auth_session("unauthorized", "token removed")
+            .await;
         let storage = TokenStorage::new()
             .await
             .map_err(|err| zbus::fdo::Error::Failed(format!("token storage error: {err}")))?;
         storage
             .delete_token()
-            .map_err(|err| zbus::fdo::Error::Failed(format!("logout failed: {err}")))?;
-        {
-            let mut auth_session = self.auth_session.write().await;
-            *auth_session = None;
-        }
-        self.set_auth_override("unauthorized", "token removed")
-            .await;
-        Ok(())
+            .map_err(|err| zbus::fdo::Error::Failed(format!("logout failed: {err}")))
     }
 
     async fn get_auth_start_url(&self) -> zbus::fdo::Result<String> {
@@ -807,10 +846,21 @@ mod tests {
     }
 
     #[test]
+    fn code_challenge_matches_the_rfc_7636_example() {
+        assert_eq!(
+            code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
     fn manual_auth_url_contains_client_id() {
-        let url =
-            ControlDbusService::manual_authorize_url("client-1", Some("http://localhost/callback"))
-                .unwrap();
+        let url = ControlDbusService::manual_authorize_url(
+            "client-1",
+            Some("http://localhost/callback"),
+            "c",
+        )
+        .unwrap();
         assert!(url.contains("oauth.yandex.ru/authorize"));
         assert!(url.contains("client_id=client-1"));
         assert!(url.contains("response_type=code"));
@@ -819,7 +869,7 @@ mod tests {
 
     #[test]
     fn manual_auth_url_without_redirect_omits_redirect_param() {
-        let url = ControlDbusService::manual_authorize_url("client-1", None).unwrap();
+        let url = ControlDbusService::manual_authorize_url("client-1", None, "c").unwrap();
         assert!(url.contains("oauth.yandex.ru/authorize"));
         assert!(url.contains("client_id=client-1"));
         assert!(!url.contains("redirect_uri="));
@@ -835,6 +885,7 @@ mod tests {
             .unwrap();
         assert!(url.contains("oauth.yandex.ru/authorize"));
         assert!(url.contains("client_id=test-client-id"));
+        assert!(url.contains("code_challenge_method=S256"));
         let (state, message) = service.get_auth_state().await.unwrap();
         assert_eq!(state, "pending");
         assert!(message.contains("verification code"));

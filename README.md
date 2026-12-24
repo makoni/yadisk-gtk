@@ -254,7 +254,6 @@ bash packaging/host/install-nautilus-extension.sh && nautilus -q
 The project follows Flatpak-first approach:
 
 - **Portal storage**: Uses `org.freedesktop.portal.Secret` for token encryption
-- **OpenURI portal**: OAuth flow opens browser via portal
 - **Host-helper model**: UI in sandbox, daemon/FUSE on host (for Flathub compatibility)
 
 Flatpak manifest: `packaging/flatpak/me.spaceinbox.yadisk.Gtk.json`

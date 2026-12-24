@@ -6,9 +6,6 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
-msgid "A local operation failed. Please try again."
-msgstr "Локальная операция завершилась ошибкой. Повторите попытку."
-
 msgid "Account"
 msgstr "Аккаунт"
 
@@ -33,17 +30,8 @@ msgstr "Статус авторизации"
 msgid "Authorization"
 msgstr "Авторизация"
 
-msgid "Authorization cancelled"
-msgstr "Авторизация отменена"
-
 msgid "Authorization cannot start because OAuth credentials are missing in daemon service."
 msgstr "Не удалось начать авторизацию, потому что в сервисе демона отсутствуют OAuth credentials."
-
-msgid "Authorization completed successfully. You can return to the app."
-msgstr "Авторизация успешно завершена. Можно вернуться в приложение."
-
-msgid "Authorization error"
-msgstr "Ошибка авторизации"
 
 msgid "Authorization failed"
 msgstr "Авторизация не удалась"
@@ -56,9 +44,6 @@ msgstr "Авторизация успешно завершена, но неск�
 
 msgid "Authorization request cancelled"
 msgstr "Запрос на авторизацию отменён"
-
-msgid "Authorization timed out"
-msgstr "Время ожидания авторизации истекло"
 
 msgid "Authorize access in your browser, then paste the verification code here."
 msgstr "Подтвердите доступ в браузере, затем вставьте сюда verification code."
@@ -105,29 +90,17 @@ msgstr "Подтвердите удаление интеграций"
 msgid "Confirm logout"
 msgstr "Подтвердите выход"
 
-msgid "Connect Yandex Disk"
-msgstr "Подключение Яндекс Диска"
-
 msgid "Connect your account and manage authorization from one place."
 msgstr "Подключите аккаунт и управляйте авторизацией из одного места."
 
 msgid "Cloud space is running low"
 msgstr "Свободное место в облаке заканчивается"
 
-msgid "Continue"
-msgstr "Продолжить"
-
-msgid "Continue?"
-msgstr "Продолжить?"
-
 msgid "Copy command"
 msgstr "Скопировать команду"
 
 msgid "Could not install integration components:"
 msgstr "Не удалось установить компоненты интеграции:"
-
-msgid "Could not open the browser"
-msgstr "Не удалось открыть браузер"
 
 msgid "Could not enable autostart:"
 msgstr "Не удалось включить автозапуск:"
@@ -195,12 +168,6 @@ msgstr "English"
 msgid "Enter Yandex OAuth client id and secret:"
 msgstr "Введите client id и secret для OAuth-приложения Яндекса:"
 
-msgid "Enter code manually"
-msgstr "Ввести код вручную"
-
-msgid "Enter the verification code:"
-msgstr "Введите verification code:"
-
 msgid "Error"
 msgstr "Ошибка"
 
@@ -246,9 +213,6 @@ msgstr "Бездействует"
 msgid "Inactive"
 msgstr "Неактивен"
 
-msgid "Input/output error"
-msgstr "Ошибка ввода-вывода"
-
 msgid "Install/update FUSE helper"
 msgstr "Установить/обновить FUSE helper"
 
@@ -279,9 +243,6 @@ msgstr "Выйти"
 msgid "Manage the user service and check current daemon state."
 msgstr "Управляйте пользовательским сервисом и проверяйте текущее состояние демона."
 
-msgid "Manual code entry"
-msgstr "Ручной ввод кода"
-
 msgid "Masked"
 msgstr "Замаскирован"
 
@@ -303,14 +264,8 @@ msgstr "Следующий шаг"
 msgid "No"
 msgstr "Нет"
 
-msgid "No callback was received from the browser. Confirm the sign-in and try again."
-msgstr "Не был получен callback от браузера. Подтвердите вход и попробуйте снова."
-
 msgid "Not now"
 msgstr "Не сейчас"
-
-msgid "OAuth code exchange failed"
-msgstr "Не удалось обменять OAuth-код"
 
 msgid "OAuth credentials required"
 msgstr "Нужны OAuth credentials"
@@ -326,9 +281,6 @@ msgstr "Открыть папку Яндекс Диска"
 
 msgid "Open browser again"
 msgstr "Открыть браузер снова"
-
-msgid "Open this URL and paste the code:"
-msgstr "Откройте этот URL и вставьте код:"
 
 msgid "Paste verification code"
 msgstr "Вставьте verification code"
@@ -489,9 +441,6 @@ msgstr "Support bundle экспортирован"
 msgid "Support bundle export failed"
 msgstr "Не удалось экспортировать support bundle"
 
-msgid "Switch to manual verification code entry?"
-msgstr "Перейти к ручному вводу verification code?"
-
 msgid "Sync"
 msgstr "Синхронизация"
 
@@ -510,17 +459,8 @@ msgstr "Папка синхронизации"
 msgid "System default"
 msgstr "Системный язык"
 
-msgid "The OpenURI portal is unavailable. You can retry or enter the code manually."
-msgstr "Портал OpenURI недоступен. Можно повторить попытку или ввести код вручную."
-
-msgid "The authorization flow failed."
-msgstr "Процесс авторизации завершился ошибкой."
-
 msgid "The file includes diagnostics state and recent daemon logs."
 msgstr "Файл включает диагностическое состояние и недавние логи демона."
-
-msgid "The authorization flow was cancelled by the user."
-msgstr "Процесс авторизации был отменён пользователем."
 
 msgid "Review it before sharing because file paths and operation names may be visible."
 msgstr "Перед отправкой проверьте файл: в нём могут быть видны пути к файлам и названия операций."
@@ -530,9 +470,6 @@ msgstr "Используйте «Экспортировать support bundle» �
 
 msgid "The sync service is not active yet."
 msgstr "Служба синхронизации ещё не перешла в активное состояние."
-
-msgid "The service did not return the code parameter. Retry sign-in or enter the code manually."
-msgstr "Сервис не вернул параметр code. Повторите вход или введите код вручную."
 
 msgid "Token is missing"
 msgstr "Токен отсутствует"
@@ -567,12 +504,6 @@ msgstr "Используйте «Запустить» при первой нас
 msgid "User service state"
 msgstr "Состояние пользовательского сервиса"
 
-msgid "Verification code"
-msgstr "Код подтверждения"
-
-msgid "Verification code was not received"
-msgstr "Код подтверждения не получен"
-
 msgid "Welcome"
 msgstr "Добро пожаловать"
 
@@ -582,17 +513,8 @@ msgstr "Цикл worker (мс)"
 msgid "YADISK_TOKEN environment variable is set"
 msgstr "Переменная окружения YADISK_TOKEN установлена"
 
-msgid "Yandex Disk connected"
-msgstr "Яндекс Диск подключён"
-
 msgid "Yes"
 msgstr "Да"
-
-msgid "You can return to the app."
-msgstr "Можно вернуться в приложение."
-
-msgid "Your system browser will open for sign-in."
-msgstr "Сейчас откроется системный браузер для входа."
 
 msgid "Available offline"
 msgstr "Доступно офлайн"
@@ -620,3 +542,9 @@ msgstr "Синхронизация"
 
 msgid "Yandex Disk action"
 msgstr "Действие Яндекс Диска"
+
+msgid "Yandex rejected the saved token. Sign in again."
+msgstr "Яндекс отклонил сохранённый токен. Войдите снова."
+
+msgid "Could not read the saved token. Unlock the keyring."
+msgstr "Не удалось прочитать сохранённый токен. Разблокируйте хранилище ключей."

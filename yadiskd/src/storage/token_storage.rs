@@ -61,6 +61,17 @@ pub enum StorageError {
     Serialization(#[from] serde_json::Error),
 }
 
+/// Where a refreshed token is written.
+pub trait TokenStore: Send + Sync {
+    fn save(&self, state: &OAuthState) -> Result<(), StorageError>;
+}
+
+impl TokenStore for TokenStorage {
+    fn save(&self, state: &OAuthState) -> Result<(), StorageError> {
+        self.save_oauth_state(state)
+    }
+}
+
 pub struct TokenStorage {
     entry: Entry,
     backend: Backend,
@@ -137,7 +148,10 @@ impl TokenStorage {
 
     fn read_raw_token(&self) -> Result<String, StorageError> {
         match &self.backend {
-            Backend::Portal(store) => store.get_token().map_err(StorageError::Portal),
+            Backend::Portal(store) => store.get_token().map_err(|err| match err {
+                PortalStoreError::TokenMissing => StorageError::TokenNotFound,
+                err => StorageError::Portal(err),
+            }),
             Backend::Keyring => match self.entry.get_password() {
                 Ok(token) => Ok(token),
                 Err(KeyringError::NoEntry) => Err(StorageError::TokenNotFound),
@@ -154,14 +168,6 @@ impl TokenStorage {
                 Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
                 Err(err) => Err(StorageError::KeyringError(err)),
             },
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn has_token(&self) -> bool {
-        match &self.backend {
-            Backend::Portal(store) => store.has_token(),
-            Backend::Keyring => self.entry.get_password().is_ok(),
         }
     }
 }

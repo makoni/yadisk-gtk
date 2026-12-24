@@ -50,6 +50,9 @@ fn is_network_unavailable_error(err: &EngineError) -> bool {
         EngineError::Transfer(crate::sync::transfer::TransferError::Request(req)) => {
             req.is_connect() || req.is_timeout()
         }
+        EngineError::TokenProvider(TokenProviderError::OAuth(
+            yadisk_core::OAuthError::Request(req),
+        )) => req.is_connect() || req.is_timeout(),
         _ => false,
     }
 }
@@ -66,31 +69,63 @@ fn should_force_signal_snapshot(
             .any(|(path, state)| current_states.get(path) != Some(state))
 }
 
-async fn resolve_oauth_state() -> anyhow::Result<crate::storage::OAuthState> {
-    match std::env::var("YADISK_TOKEN") {
-        Ok(token) => Ok(crate::storage::OAuthState::from_access_token(token)),
-        Err(_) => {
-            let storage = match tokio::time::timeout(Duration::from_secs(3), TokenStorage::new())
-                .await
-            {
-                Ok(Ok(storage)) => storage,
-                Ok(Err(err)) => {
-                    eprintln!("[yadiskd] warning: token storage unavailable at startup: {err}");
-                    return Ok(crate::storage::OAuthState::from_access_token(String::new()));
-                }
-                Err(_) => {
-                    eprintln!("[yadiskd] warning: token storage init timed out at startup");
-                    return Ok(crate::storage::OAuthState::from_access_token(String::new()));
-                }
-            };
-            Ok(match storage.get_oauth_state() {
-                Ok(state) => state,
-                Err(err) => {
-                    eprintln!("[yadiskd] warning: saved token is unavailable at startup: {err}");
-                    crate::storage::OAuthState::from_access_token(String::new())
-                }
-            })
+enum SavedToken {
+    Found(OAuthState, Option<Arc<dyn TokenStore>>),
+    Missing,
+    Unavailable,
+}
+
+async fn load_saved_token() -> SavedToken {
+    let fixed = std::env::var("YADISK_TOKEN").unwrap_or_default();
+    if !fixed.trim().is_empty() {
+        return SavedToken::Found(OAuthState::from_access_token(fixed.trim()), None);
+    }
+    let storage = match tokio::time::timeout(Duration::from_secs(3), TokenStorage::new()).await {
+        Ok(Ok(storage)) => Arc::new(storage),
+        Ok(Err(err)) => {
+            eprintln!("[yadiskd] warning: token storage unavailable: {err}");
+            return SavedToken::Unavailable;
         }
+        Err(_) => {
+            eprintln!("[yadiskd] warning: token storage init timed out");
+            return SavedToken::Unavailable;
+        }
+    };
+    let reader = Arc::clone(&storage);
+    match tokio::task::spawn_blocking(move || reader.get_oauth_state()).await {
+        Ok(Ok(state)) if state.access_token.trim().is_empty() => SavedToken::Missing,
+        Ok(Ok(state)) => SavedToken::Found(state, Some(storage)),
+        Ok(Err(StorageError::TokenNotFound)) => SavedToken::Missing,
+        Ok(Err(err)) => {
+            eprintln!("[yadiskd] warning: saved token is unavailable: {err}");
+            SavedToken::Unavailable
+        }
+        Err(err) => {
+            eprintln!("[yadiskd] warning: reading the saved token failed: {err}");
+            SavedToken::Unavailable
+        }
+    }
+}
+
+/// Keeps trying to read the saved token while the storage is unavailable. The
+/// growing delay is there because every attempt may ask to unlock the keyring.
+async fn wait_for_token_storage(engine: Arc<SyncEngine>, shutdown: CancellationToken) {
+    let mut delay = Duration::from_secs(5);
+    while engine.auth_status() == AuthStatus::StorageUnavailable {
+        if sleep_or_shutdown(&shutdown, delay).await {
+            return;
+        }
+        if engine.auth_status() != AuthStatus::StorageUnavailable {
+            return;
+        }
+        match load_saved_token().await {
+            SavedToken::Found(state, Some(store)) => {
+                engine.restore_sign_in(Some((state, store))).await;
+            }
+            SavedToken::Missing => engine.restore_sign_in(None).await,
+            _ => {}
+        }
+        delay = (delay * 2).min(Duration::from_secs(1800));
     }
 }
 

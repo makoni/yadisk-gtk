@@ -118,7 +118,12 @@ pub fn recent_daemon_journal(limit: usize) -> Result<String> {
 }
 
 pub fn configure_oauth_credentials(client_id: &str, client_secret: &str) -> Result<()> {
-    configure_oauth_credentials_with_redirect(client_id, client_secret, None)
+    // The redirect address is only set by hand, so do not lose it.
+    let redirect_uri = read_oauth_from_env_file(&oauth_env_path()?)
+        .ok()
+        .flatten()
+        .and_then(|(_, _, redirect_uri)| redirect_uri);
+    configure_oauth_credentials_with_redirect(client_id, client_secret, redirect_uri.as_deref())
 }
 
 pub fn configure_oauth_credentials_with_redirect(
@@ -152,19 +157,35 @@ pub fn configure_oauth_credentials_with_redirect(
             quote_env_value(redirect_uri)
         ));
     }
-    std::fs::write(&env_file, payload)
+    write_private_file(&env_file, &payload)
         .with_context(|| format!("failed to write {}", env_file.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to chmod {}", env_file.display()))?;
-    }
     sync_user_service_unit_for_action(ServiceAction::Start)?;
     if run_service_action(ServiceAction::Restart).is_err() {
         run_service_action(ServiceAction::Start)?;
     }
     Ok(())
+}
+
+/// Replaces a file without other users being able to read it at any moment.
+fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    let result = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(content.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 pub fn oauth_credentials_configured() -> bool {
@@ -627,6 +648,19 @@ mod tests {
             Some(("client-id".to_string(), "secret".to_string(), None))
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn private_file_replaces_a_readable_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("yadisk-ui-private-{}", std::process::id()));
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&path, "new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

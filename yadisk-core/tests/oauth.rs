@@ -36,6 +36,7 @@ async fn exchange_code_posts_form_data() {
         .and(body_string_contains(
             "redirect_uri=http%3A%2F%2Flocalhost%2Fcallback",
         ))
+        .and(body_string_contains("code_verifier=verifier-1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "access_token": "token",
             "token_type": "bearer",
@@ -48,7 +49,11 @@ async fn exchange_code_posts_form_data() {
 
     let client = OAuthClient::with_base_url(&server.uri(), "client-id", "secret").unwrap();
     let token = client
-        .exchange_code("auth-code", Some("http://localhost/callback"))
+        .exchange_code(
+            "auth-code",
+            Some("http://localhost/callback"),
+            Some("verifier-1"),
+        )
         .await
         .unwrap();
 

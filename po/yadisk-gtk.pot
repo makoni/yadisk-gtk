@@ -5,9 +5,6 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
-msgid "A local operation failed. Please try again."
-msgstr ""
-
 msgid "Account"
 msgstr ""
 
@@ -32,16 +29,7 @@ msgstr ""
 msgid "Authorization"
 msgstr ""
 
-msgid "Authorization cancelled"
-msgstr ""
-
 msgid "Authorization cannot start because OAuth credentials are missing in daemon service."
-msgstr ""
-
-msgid "Authorization completed successfully. You can return to the app."
-msgstr ""
-
-msgid "Authorization error"
 msgstr ""
 
 msgid "Authorization failed"
@@ -54,9 +42,6 @@ msgid "Authorization succeeded, but some follow-up steps need attention:"
 msgstr ""
 
 msgid "Authorization request cancelled"
-msgstr ""
-
-msgid "Authorization timed out"
 msgstr ""
 
 msgid "Authorize access in your browser, then paste the verification code here."
@@ -104,28 +89,16 @@ msgstr ""
 msgid "Confirm logout"
 msgstr ""
 
-msgid "Connect Yandex Disk"
-msgstr ""
-
 msgid "Connect your account and manage authorization from one place."
 msgstr ""
 
 msgid "Cloud space is running low"
 msgstr ""
 
-msgid "Continue"
-msgstr ""
-
-msgid "Continue?"
-msgstr ""
-
 msgid "Copy command"
 msgstr ""
 
 msgid "Could not install integration components:"
-msgstr ""
-
-msgid "Could not open the browser"
 msgstr ""
 
 msgid "Could not enable autostart:"
@@ -194,12 +167,6 @@ msgstr ""
 msgid "Enter Yandex OAuth client id and secret:"
 msgstr ""
 
-msgid "Enter code manually"
-msgstr ""
-
-msgid "Enter the verification code:"
-msgstr ""
-
 msgid "Error"
 msgstr ""
 
@@ -245,9 +212,6 @@ msgstr ""
 msgid "Inactive"
 msgstr ""
 
-msgid "Input/output error"
-msgstr ""
-
 msgid "Install/update FUSE helper"
 msgstr ""
 
@@ -278,9 +242,6 @@ msgstr ""
 msgid "Manage the user service and check current daemon state."
 msgstr ""
 
-msgid "Manual code entry"
-msgstr ""
-
 msgid "Masked"
 msgstr ""
 
@@ -302,13 +263,7 @@ msgstr ""
 msgid "No"
 msgstr ""
 
-msgid "No callback was received from the browser. Confirm the sign-in and try again."
-msgstr ""
-
 msgid "Not now"
-msgstr ""
-
-msgid "OAuth code exchange failed"
 msgstr ""
 
 msgid "OAuth credentials required"
@@ -324,9 +279,6 @@ msgid "Open Yandex Disk Folder"
 msgstr ""
 
 msgid "Open browser again"
-msgstr ""
-
-msgid "Open this URL and paste the code:"
 msgstr ""
 
 msgid "Paste verification code"
@@ -488,9 +440,6 @@ msgstr ""
 msgid "Support bundle export failed"
 msgstr ""
 
-msgid "Switch to manual verification code entry?"
-msgstr ""
-
 msgid "Sync"
 msgstr ""
 
@@ -509,16 +458,7 @@ msgstr ""
 msgid "System default"
 msgstr ""
 
-msgid "The OpenURI portal is unavailable. You can retry or enter the code manually."
-msgstr ""
-
-msgid "The authorization flow failed."
-msgstr ""
-
 msgid "The file includes diagnostics state and recent daemon logs."
-msgstr ""
-
-msgid "The authorization flow was cancelled by the user."
 msgstr ""
 
 msgid "Review it before sharing because file paths and operation names may be visible."
@@ -528,9 +468,6 @@ msgid "Use Export support bundle when reporting issues so the current diagnostic
 msgstr ""
 
 msgid "The sync service is not active yet."
-msgstr ""
-
-msgid "The service did not return the code parameter. Retry sign-in or enter the code manually."
 msgstr ""
 
 msgid "Token is missing"
@@ -566,12 +503,6 @@ msgstr ""
 msgid "User service state"
 msgstr ""
 
-msgid "Verification code"
-msgstr ""
-
-msgid "Verification code was not received"
-msgstr ""
-
 msgid "Welcome"
 msgstr ""
 
@@ -581,16 +512,7 @@ msgstr ""
 msgid "YADISK_TOKEN environment variable is set"
 msgstr ""
 
-msgid "Yandex Disk connected"
-msgstr ""
-
 msgid "Yes"
-msgstr ""
-
-msgid "You can return to the app."
-msgstr ""
-
-msgid "Your system browser will open for sign-in."
 msgstr ""
 
 msgid "Available offline"
@@ -618,4 +540,10 @@ msgid "Syncing"
 msgstr ""
 
 msgid "Yandex Disk action"
+msgstr ""
+
+msgid "Yandex rejected the saved token. Sign in again."
+msgstr ""
+
+msgid "Could not read the saved token. Unlock the keyring."
 msgstr ""
