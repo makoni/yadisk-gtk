@@ -318,6 +318,7 @@ impl DaemonRuntime {
                     }
                     continue;
                 }
+                let listing_started = std::time::Instant::now();
                 match engine_for_cloud
                     .sync_directory_incremental(&remote_root)
                     .await
@@ -333,10 +334,10 @@ impl DaemonRuntime {
                         if let Some(space_status) = engine_for_cloud.cloud_space_status().await {
                             cloud_space_low_cloud.store(space_status.low, Ordering::SeqCst);
                         }
-                        if delta.indexed > 0 || delta.deleted > 0 || delta.enqueued_downloads > 0 {
+                        if delta.changed > 0 || delta.deleted > 0 || delta.enqueued_downloads > 0 {
                             eprintln!(
-                                "[yadiskd] cloud delta: indexed={}, deleted={}, enqueued_downloads={}",
-                                delta.indexed, delta.deleted, delta.enqueued_downloads
+                                "[yadiskd] cloud delta: changed={}, deleted={}, enqueued_downloads={}",
+                                delta.changed, delta.deleted, delta.enqueued_downloads
                             );
                         }
                     }
@@ -355,7 +356,8 @@ impl DaemonRuntime {
                         }
                     }
                 }
-                if sleep_or_shutdown(&shutdown_cloud, cloud_poll_interval).await {
+                let pause = pause_after_listing(cloud_poll_interval, listing_started.elapsed());
+                if sleep_or_shutdown(&shutdown_cloud, pause).await {
                     break;
                 }
             }
@@ -387,6 +389,7 @@ impl DaemonRuntime {
         let shutdown_materialize = shutdown.child_token();
         let materialize_handle = tokio::spawn(async move {
             let mut history = MaterializeHistory::default();
+            let mut watch = IndexWatch::default();
             loop {
                 if shutdown_materialize.is_cancelled() {
                     break;
@@ -414,6 +417,17 @@ impl DaemonRuntime {
                     history = MaterializeHistory::default();
                 }
                 let in_sync = folder_materialize.in_sync.load(Ordering::SeqCst);
+                if !in_sync || !history.is_settled() {
+                    watch.repeat();
+                }
+                if !watch.needs_pass(engine_for_materialize.index_changes()) && !history.skip_pass()
+                {
+                    drop(access);
+                    if sleep_or_shutdown(&shutdown_materialize, Duration::from_secs(1)).await {
+                        break;
+                    }
+                    continue;
+                }
                 let scanned = if in_sync {
                     ingest_missed_paths(
                         &engine_for_materialize,
@@ -433,6 +447,7 @@ impl DaemonRuntime {
                     .await
                 };
                 if let Err(err) = scanned {
+                    watch.repeat();
                     eprintln!("[yadiskd] local scan error: {err}");
                     // Without the scan deleted files would be restored and local
                     // changes missed, so try again before touching anything.
@@ -473,10 +488,12 @@ impl DaemonRuntime {
                                     )
                                     .await
                                 {
+                                    watch.repeat();
                                     eprintln!("[yadiskd] materialize prune error: {err}");
                                 }
                             }
                             Err(err) => {
+                                watch.repeat();
                                 eprintln!("[yadiskd] materialize metadata collection error: {err}")
                             }
                         }
@@ -605,6 +622,8 @@ impl DaemonRuntime {
         let shutdown_signal = shutdown.child_token();
         let signal_handle = tokio::spawn(async move {
             let mut known_states: HashMap<String, &'static str> = HashMap::new();
+            let mut current_states: HashMap<String, &'static str> = HashMap::new();
+            let mut watch = IndexWatch::default();
             let mut known_tray_state: Option<TraySyncState> = None;
             let mut known_tray_language: Option<String> = None;
             let mut known_daemon_state: Option<(&'static str, &'static str)> = None;
@@ -622,21 +641,40 @@ impl DaemonRuntime {
                     resolve_effective_language(load_ui_preferences().language_preference);
                 let language_changed =
                     known_tray_language.as_deref() != Some(tray_language.as_str());
-                if let Ok(states) = engine_for_signals.display_states(&signal_root).await {
-                    let current_states: HashMap<_, _> = states
-                        .into_iter()
-                        .map(|(path, state)| {
-                            (
-                                path,
-                                SyncDbusService::from_path_display_state(state).as_str(),
-                            )
-                        })
-                        .collect();
-                    // Late listeners ask for the full state.
-                    for (path, state) in changed_states(&known_states, &current_states) {
+                let index_changed = watch.needs_pass(engine_for_signals.index_changes());
+                let mut readable = true;
+                if index_changed {
+                    match engine_for_signals.display_states(&signal_root).await {
+                        Ok(states) => {
+                            current_states = states
+                                .into_iter()
+                                .map(|(path, state)| {
+                                    let state = SyncDbusService::from_path_display_state(state);
+                                    (path, state.as_str())
+                                })
+                                .collect();
+                        }
+                        Err(_) => {
+                            readable = false;
+                            watch.repeat();
+                        }
+                    }
+                }
+                if readable {
+                    if index_changed && let Err(err) = engine_for_signals.flush_index().await {
+                        eprintln!("[yadiskd] failed to flush the index: {err}");
+                    }
+                    let changed = if index_changed {
+                        // Late listeners ask for the full state.
+                        changed_states(&known_states, &current_states)
+                    } else {
+                        Vec::new()
+                    };
+                    for (path, state) in changed {
                         if let Err(err) =
                             SyncDbusService::state_changed(&signal_emitter, &path, state).await
                         {
+                            watch.repeat();
                             eprintln!("[yadiskd] failed to emit state_changed for {path}: {err}");
                         } else if current_states.contains_key(&path) {
                             known_states.insert(path, state);
@@ -701,7 +739,7 @@ impl DaemonRuntime {
                 }
                 known_tray_language = Some(tray_language);
 
-                if let Ok(conflicts) = engine_for_signals.list_conflicts().await {
+                if index_changed && let Ok(conflicts) = engine_for_signals.list_conflicts().await {
                     for conflict in conflicts {
                         if conflict.id <= last_conflict_id {
                             continue;
@@ -880,6 +918,7 @@ include!("daemon_helpers.rs");
 include!("daemon_materialize.rs");
 include!("daemon_scan.rs");
 include!("daemon_mount.rs");
+include!("daemon_pace.rs");
 
 #[cfg(test)]
 #[path = "daemon_tests.rs"]

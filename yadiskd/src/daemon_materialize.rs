@@ -20,6 +20,18 @@ struct MaterializeHistory {
 }
 
 impl MaterializeHistory {
+    /// Whether nothing waits for a second look.
+    fn is_settled(&self) -> bool {
+        self.missing.is_empty() && self.stale.is_empty() && self.untracked.is_empty()
+    }
+
+    /// Counts a pass that is not needed. Returns whether it is time for the
+    /// regular scan, which finds what neither the index nor an event told.
+    fn skip_pass(&mut self) -> bool {
+        self.passes_since_scan += 1;
+        self.passes_since_scan >= RESCAN_PASSES
+    }
+
     fn begin_pass(&mut self) -> HashSet<PathBuf> {
         std::mem::take(&mut self.missing)
     }

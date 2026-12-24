@@ -668,7 +668,7 @@ impl SyncEngine {
             let items = self
                 .call_with_fresh_client(|client| {
                     let path = path.clone();
-                    async move { client.list_directory_all(&path, 100, None).await }
+                    async move { client.list_directory_all(&path, LISTING_PAGE_SIZE, None).await }
                 })
                 .await?;
             for item in items {

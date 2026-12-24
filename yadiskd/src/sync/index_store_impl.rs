@@ -1,11 +1,14 @@
 impl IndexStore {
     pub fn from_pool(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            changes: None,
+        }
     }
 
     pub async fn new(database_url: &str) -> Result<Self, IndexError> {
         let pool = SqlitePool::connect(database_url).await?;
-        let store = Self { pool };
+        let store = Self::from_pool(pool);
         store.init().await?;
         Ok(store)
     }
@@ -15,14 +18,55 @@ impl IndexStore {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        Self::open(&db_path).await
+    }
+
+    pub async fn open(db_path: &Path) -> Result<Self, IndexError> {
         let options = SqliteConnectOptions::new()
-            .filename(&db_path)
+            .filename(db_path)
             .create_if_missing(true)
+            // Waiting for the disk after each of thousands of rows would take
+            // minutes. After a power failure the last changes may be missing,
+            // which the scan at the start finds out.
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
             .pragma("foreign_keys", "ON");
-        let pool = SqlitePool::connect_with(options).await?;
-        let store = Self { pool };
+        let changes = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&changes);
+        let pool = SqlitePoolOptions::new()
+            .after_connect(move |connection, _| {
+                let counter = Arc::clone(&counter);
+                Box::pin(async move {
+                    connection
+                        .lock_handle()
+                        .await?
+                        .set_update_hook(move |_| {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                        });
+                    Ok(())
+                })
+            })
+            .connect_with(options)
+            .await?;
+        let store = Self {
+            pool,
+            changes: Some(changes),
+        };
         store.init().await?;
         Ok(store)
+    }
+
+    /// Waits until everything written so far survives a power failure.
+    pub async fn flush(&self) -> Result<(), IndexError> {
+        sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// A number that differs if the index may have changed in this process.
+    pub fn changes(&self) -> Option<u64> {
+        Some(self.changes.as_ref()?.load(Ordering::SeqCst))
     }
 
     #[cfg(test)]

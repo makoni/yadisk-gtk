@@ -1,12 +1,21 @@
 #![allow(dead_code)]
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use futures_util::TryStreamExt;
 use sqlx::{
     Row, SqlitePool,
     migrate::Migrator,
-    sqlite::{SqliteConnectOptions, SqliteRow},
+    sqlite::{
+        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
+    },
 };
 use thiserror::Error;
 
@@ -246,6 +255,9 @@ pub struct ConflictRecord {
 #[derive(Clone)]
 pub struct IndexStore {
     pool: SqlitePool,
+    /// Grows with every changed row, shortly before the change is visible.
+    /// `None` if the connections were made elsewhere and are not observed.
+    changes: Option<Arc<AtomicU64>>,
 }
 
 include!("index_store_impl.rs");

@@ -1116,3 +1116,54 @@ async fn nothing_is_sent_while_the_account_is_not_confirmed() {
     h.work().await;
     assert!(h.remote().is_empty());
 }
+
+#[tokio::test]
+async fn index_reports_changes_and_an_unchanged_listing_makes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = IndexStore::open(&dir.path().join("index.db"))
+        .await
+        .unwrap();
+    let mut h = Harness::start(&[("disk:/D", None), ("disk:/D/a.txt", Some(b"A"))]).await;
+    h.index = index.clone();
+    h.engine = SyncEngine::new(
+        YadiskClient::with_base_url(&h._server.uri(), "token").unwrap(),
+        index.clone(),
+        h.cache.path().to_path_buf(),
+    );
+    let empty = index.changes().unwrap();
+    h.poll().await;
+    let listed = index.changes().unwrap();
+    assert!(listed > empty);
+    h.poll().await;
+    h.engine.display_states("disk:/").await.unwrap();
+    assert!(!h.engine.run_once().await.unwrap());
+    assert_eq!(index.changes().unwrap(), listed);
+
+    h.disk.0.lock().unwrap().put("disk:/D/a.txt", Some(b"B"));
+    h.poll().await;
+    assert!(index.changes().unwrap() > listed);
+    let known = index
+        .get_item_by_path("disk:/D/a.txt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(known.hash.unwrap(), format!("{:x}", md5::compute(b"B")));
+}
+
+#[test]
+fn passes_follow_changes_and_long_listings_are_rare() {
+    let mut watch = IndexWatch::default();
+    let passes = |watch: &mut IndexWatch, changes| {
+        (0..10).filter(|_| watch.needs_pass(changes)).count() as u32
+    };
+    assert_eq!(passes(&mut watch, Some(0)), PASSES_AFTER_CHANGE);
+    assert_eq!(passes(&mut watch, Some(0)), 0);
+    assert_eq!(passes(&mut watch, Some(1)), PASSES_AFTER_CHANGE);
+    watch.repeat();
+    assert_eq!(passes(&mut watch, Some(1)), PASSES_AFTER_CHANGE);
+    assert_eq!(passes(&mut watch, None), 10);
+
+    let configured = Duration::from_secs(15);
+    let pause = |seconds| pause_after_listing(configured, Duration::from_secs(seconds)).as_secs();
+    assert_eq!((pause(0), pause(10), pause(3600)), (15, 90, 600));
+}

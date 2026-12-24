@@ -23,7 +23,8 @@ impl SyncEngine {
         }
         tokio::fs::rename(staged, &target).await?;
         self.enqueue_upload(path).await?;
-        Ok(())
+        // The cache has the only copy.
+        self.flush_index().await
     }
 
     pub async fn make_directory(&self, path: &str) -> Result<(), EngineError> {
@@ -52,7 +53,7 @@ impl SyncEngine {
             return Err(EngineError::OperationFailed);
         }
         self.ingest_local_move_locked(from, to).await?;
-        Ok(())
+        self.flush_index().await
     }
 
     async fn remove_cached(&self, path: &str) -> Result<(), EngineError> {
