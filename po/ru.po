@@ -531,9 +531,6 @@ msgstr "Частично доступно офлайн"
 msgid "Remove Offline Copy"
 msgstr "Удалить офлайн-копию"
 
-msgid "Save Offline"
-msgstr "Сделать офлайн"
-
 msgid "Sync error"
 msgstr "Ошибка синхронизации"
 
@@ -548,3 +545,9 @@ msgstr "Яндекс отклонил сохранённый токен. Вой�
 
 msgid "Could not read the saved token. Unlock the keyring."
 msgstr "Не удалось прочитать сохранённый токен. Разблокируйте хранилище ключей."
+
+msgid "The file was changed both here and in the cloud"
+msgstr "Файл изменили и здесь, и в облаке"
+
+msgid "Your version was saved as {name}"
+msgstr "Ваша версия сохранена как {name}"

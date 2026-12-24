@@ -5,14 +5,10 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-static NEXT_ACTION_ID: AtomicUsize = AtomicUsize::new(1);
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 
-use glib_sys::{
-    GFALSE, GList, GType, g_free, g_list_append, g_main_context_default, g_main_context_invoke,
-    gpointer,
-};
+use glib_sys::{GFALSE, GList, GType, g_free, g_idle_add, g_list_append, gpointer};
 use gobject_sys::{
     GClosure, GInterfaceInfo, GObject, GObjectClass, GTypeInfo, GTypeInterface, GTypeModule,
     g_object_get_type, g_object_unref, g_signal_connect_data, g_type_module_add_interface,
@@ -111,16 +107,19 @@ unsafe extern "C" {
     ) -> *mut NautilusMenuItem;
 }
 
-#[derive(Clone)]
 struct ActionContext {
     action: NautilusAction,
     local_paths: Vec<PathBuf>,
 }
 
-static CLIENT: OnceLock<Option<Arc<SyncDbusClient>>> = OnceLock::new();
-static SYNC_ROOT: OnceLock<PathBuf> = OnceLock::new();
-static STATE_CACHE: OnceLock<RwLock<HashMap<String, SyncUiState>>> = OnceLock::new();
-static ACTION_CONTEXTS: OnceLock<Mutex<HashMap<usize, ActionContext>>> = OnceLock::new();
+/// What the interface thread needs. It never waits for the daemon, only for this
+/// lock, which is held for memory access alone.
+struct PluginState {
+    sync_root: PathBuf,
+    cache: StateCache,
+}
+
+static STATE: OnceLock<Mutex<PluginState>> = OnceLock::new();
 static SIGNAL_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static REGISTERED_TYPE: AtomicUsize = AtomicUsize::new(0);
 static REGISTERED_TYPES: OnceLock<[GType; 1]> = OnceLock::new();
@@ -132,9 +131,6 @@ pub unsafe extern "C" fn nautilus_module_initialize(module: *mut GTypeModule) {
     }
     let registered = ensure_registered_type(module);
     let _ = REGISTERED_TYPES.set([registered]);
-    let _ = dbus_client();
-    let _ = state_cache();
-    let _ = action_contexts();
     start_signal_thread_once();
 }
 
@@ -233,11 +229,15 @@ unsafe extern "C" fn info_provider_update_file_info(
     _update_complete: *mut GClosure,
     _handle: *mut *mut NautilusOperationHandle,
 ) -> NautilusOperationResult {
-    let Some(local_path) = file_info_to_local_path(file) else {
+    // Files outside of the sync folder and files the daemon does not know stay
+    // without an emblem.
+    let Some(state) = file_info_to_local_path(file).and_then(|path| {
+        let mut plugin = plugin_state();
+        let remote = map_local_to_remote(&path, &plugin.sync_root)?;
+        plugin.cache.show(&remote)
+    }) else {
         return NautilusOperationResult::Complete;
     };
-
-    let state = state_for_local_path(&local_path).unwrap_or(SyncUiState::CloudOnly);
 
     let emblem = CString::new(emblem_for_state(state)).expect("valid emblem");
     let attr_state_name = CString::new("yadisk::state").expect("valid attr name");
@@ -270,23 +270,34 @@ unsafe extern "C" fn menu_provider_get_file_items(
     _provider: *mut NautilusMenuProvider,
     files: *mut GList,
 ) -> *mut GList {
-    let local_paths = file_infos_to_local_paths(files);
-    if local_paths.is_empty() {
-        return ptr::null_mut();
-    }
-
-    let state = state_for_local_path(&local_paths[0]).unwrap_or(SyncUiState::CloudOnly);
+    let selection: Vec<_> = {
+        let plugin = plugin_state();
+        file_infos_to_local_paths(files)
+            .into_iter()
+            .filter_map(|path| {
+                let remote = map_local_to_remote(&path, &plugin.sync_root)?;
+                let state = plugin.cache.get(&remote);
+                Some((path, state))
+            })
+            .collect()
+    };
     let mut items: *mut GList = ptr::null_mut();
-    for spec in menu_for_state(state) {
+    for (action, local_paths) in menu_for_selection(&selection) {
         let item = create_menu_item(
-            &format!("YadiskRust::{}", spec.id),
-            spec.label.as_str(),
+            &format!("YadiskRust::{}", action.id()),
+            action.label().as_str(),
             tr("Yandex Disk action").as_str(),
         );
         if item.is_null() {
             continue;
         }
-        attach_action_context(item, spec.action, &local_paths);
+        attach_action_context(
+            item,
+            ActionContext {
+                action,
+                local_paths,
+            },
+        );
         items = g_list_append(items, item as gpointer);
     }
     items
@@ -305,34 +316,7 @@ fn create_menu_item(name: &str, label: &str, tip: &str) -> *mut NautilusMenuItem
     unsafe { nautilus_menu_item_new(name.as_ptr(), label.as_ptr(), tip.as_ptr(), ptr::null()) }
 }
 
-fn attach_action_context(
-    item: *mut NautilusMenuItem,
-    action: NautilusAction,
-    local_paths: &[PathBuf],
-) {
-    if item.is_null() {
-        return;
-    }
-
-    let id = NEXT_ACTION_ID.fetch_add(1, Ordering::Relaxed);
-
-    if let Ok(mut contexts) = action_contexts().lock() {
-        if contexts.len() > 8192 {
-            contexts.clear();
-        }
-        contexts.insert(
-            id,
-            ActionContext {
-                action,
-                local_paths: local_paths.to_vec(),
-            },
-        );
-    }
-
-    let Ok(signal_name) = CString::new("activate") else {
-        return;
-    };
-
+fn attach_action_context(item: *mut NautilusMenuItem, context: ActionContext) {
     #[allow(clippy::missing_transmute_annotations)]
     let callback = Some(unsafe {
         std::mem::transmute::<
@@ -342,63 +326,46 @@ fn attach_action_context(
     });
 
     unsafe {
+        // The signal owns the context and frees it together with the menu item.
         g_signal_connect_data(
             item as *mut GObject,
-            signal_name.as_ptr(),
+            c"activate".as_ptr(),
             callback,
-            id as gpointer,
-            None,
+            Box::into_raw(Box::new(context)) as gpointer,
+            Some(free_action_context),
             0,
         );
     }
 }
 
+unsafe extern "C" fn free_action_context(data: gpointer, _closure: *mut GClosure) {
+    drop(Box::from_raw(data as *mut ActionContext));
+}
+
 unsafe extern "C" fn menu_item_activate_cb(_item: *mut NautilusMenuItem, user_data: gpointer) {
-    let id = user_data as usize;
-    let context = {
-        let Ok(contexts) = action_contexts().lock() else {
-            eprintln!("[yadisk-nautilus] action context lock failed");
-            return;
-        };
-        contexts.get(&id).cloned()
-    };
-    let Some(context) = context else {
-        eprintln!("[yadisk-nautilus] action context not found");
-        return;
-    };
-
-    let Some(client) = dbus_client().cloned() else {
-        eprintln!("[yadisk-nautilus] dbus client unavailable");
-        return;
-    };
-
-    for local_path in context.local_paths {
-        let Ok(candidates) = map_local_to_remote_candidates(&local_path, sync_root()) else {
-            continue;
-        };
-        eprintln!(
-            "[yadisk-nautilus] action {:?} request for {}",
-            context.action,
-            local_path.display()
-        );
-        match client.perform_action_with_fallback(&candidates, context.action) {
-            Ok(_) => {
-                eprintln!(
-                    "[yadisk-nautilus] action {:?} queued for {}",
-                    context.action,
-                    local_path.display()
-                );
-                invalidate_file_info_for_local_path(&local_path);
-                invalidate_parent_info_for_local_path(&local_path);
+    let context = &*(user_data as *const ActionContext);
+    let action = context.action;
+    let sync_root = plugin_state().sync_root.clone();
+    let remote_paths: Vec<_> = context
+        .local_paths
+        .iter()
+        .filter_map(|path| map_local_to_remote(path, &sync_root))
+        .collect();
+    // The new states arrive as signals.
+    thread::spawn(move || {
+        let client = match SyncDbusClient::connect_session() {
+            Ok(client) => client,
+            Err(err) => {
+                eprintln!("[yadisk-nautilus] action {action:?} failed: {err}");
+                return;
             }
-            Err(err) => eprintln!(
-                "[yadisk-nautilus] action {:?} failed for {}: {}",
-                context.action,
-                local_path.display(),
-                err
-            ),
+        };
+        for path in remote_paths {
+            if let Err(err) = client.perform_action(&path, action) {
+                eprintln!("[yadisk-nautilus] action {action:?} failed for {path}: {err}");
+            }
         }
-    }
+    });
 }
 
 fn file_infos_to_local_paths(mut files: *mut GList) -> Vec<PathBuf> {
@@ -433,32 +400,26 @@ fn file_info_to_local_path(file_info: *mut NautilusFileInfo) -> Option<PathBuf> 
         if parsed.scheme() != "file" {
             return None;
         }
-        let path = parsed.to_file_path().ok()?;
-        if !path.starts_with(sync_root()) {
-            return None;
-        }
-        Some(path)
+        parsed.to_file_path().ok()
     }
 }
 
-fn queue_invalidate_for_local_path(local_path: PathBuf) {
-    let path = Box::new(local_path);
+/// Asks Files to draw these paths again. Works from any thread.
+fn queue_refresh(local_paths: Vec<PathBuf>) {
+    if local_paths.is_empty() {
+        return;
+    }
+    let data = Box::into_raw(Box::new(local_paths)) as gpointer;
     unsafe {
-        g_main_context_invoke(
-            g_main_context_default(),
-            Some(invalidate_file_info_cb),
-            Box::into_raw(path) as gpointer,
-        );
+        g_idle_add(Some(refresh_cb), data);
     }
 }
 
-unsafe extern "C" fn invalidate_file_info_cb(data: gpointer) -> glib_sys::gboolean {
-    if data.is_null() {
-        return GFALSE;
+unsafe extern "C" fn refresh_cb(data: gpointer) -> glib_sys::gboolean {
+    let paths = Box::from_raw(data as *mut Vec<PathBuf>);
+    for path in paths.iter() {
+        invalidate_file_info_for_local_path(path);
     }
-    let path = Box::from_raw(data as *mut PathBuf);
-    invalidate_file_info_for_local_path(&path);
-    invalidate_parent_info_for_local_path(&path);
     GFALSE
 }
 

@@ -530,9 +530,6 @@ msgstr ""
 msgid "Remove Offline Copy"
 msgstr ""
 
-msgid "Save Offline"
-msgstr ""
-
 msgid "Sync error"
 msgstr ""
 
@@ -546,4 +543,10 @@ msgid "Yandex rejected the saved token. Sign in again."
 msgstr ""
 
 msgid "Could not read the saved token. Unlock the keyring."
+msgstr ""
+
+msgid "The file was changed both here and in the cloud"
+msgstr ""
+
+msgid "Your version was saved as {name}"
 msgstr ""
