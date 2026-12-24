@@ -14,7 +14,8 @@ async fn get_disk_info_includes_oauth_header() {
             "total_space": 1024,
             "used_space": 256,
             "trash_size": 0,
-            "is_paid": false
+            "is_paid": false,
+            "user": {"uid": 42, "login": "somebody"}
         })))
         .mount(&server)
         .await;
@@ -25,6 +26,7 @@ async fn get_disk_info_includes_oauth_header() {
     assert_eq!(info.total_space, 1024);
     assert_eq!(info.used_space, 256);
     assert!(!info.is_paid);
+    assert_eq!(info.user.unwrap().uid.as_deref(), Some("42"));
 }
 
 #[tokio::test]

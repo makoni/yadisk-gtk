@@ -562,3 +562,24 @@ msgstr ""
 
 msgid "Retry Sync"
 msgstr ""
+
+msgid "The files here belong to another account. Synchronization is paused."
+msgstr ""
+
+msgid "Paused: another account is signed in"
+msgstr ""
+
+msgid "Use This Account"
+msgstr ""
+
+msgid "Use this account?"
+msgstr ""
+
+msgid "The files of the previous account stay on this computer in a separate folder. Changes that were not uploaded remain only there. To go on with the previous account, log out and sign in to it."
+msgstr ""
+
+msgid "Account changed"
+msgstr ""
+
+msgid "Files of the previous account were moved to:"
+msgstr ""

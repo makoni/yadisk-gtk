@@ -40,7 +40,10 @@
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         let store = IndexStore::from_pool(pool);
         store.init().await.unwrap();
-        SyncEngine::new(client, store, cache_root.to_path_buf()).with_token_provider(token_provider)
+        let engine = SyncEngine::new(client, store, cache_root.to_path_buf())
+            .with_token_provider(token_provider);
+        engine.set_account_check(AccountCheck::Same);
+        engine
     }
 
     struct AcceptingStore;

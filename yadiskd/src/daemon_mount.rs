@@ -15,6 +15,8 @@ pub struct SyncFolder {
     in_sync: AtomicBool,
     events_enabled: AtomicBool,
     mount_seen: std::sync::Mutex<std::time::Instant>,
+    /// Grows when another folder takes the place of the watched one.
+    generation: AtomicU64,
 }
 
 impl Default for SyncFolder {
@@ -33,6 +35,7 @@ impl SyncFolder {
             in_sync: AtomicBool::new(false),
             events_enabled: AtomicBool::new(false),
             mount_seen: std::sync::Mutex::new(std::time::Instant::now()),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -103,6 +106,78 @@ impl SyncFolder {
         }
         Ok(())
     }
+
+    /// Starts over with the account the user is signed in to. The files of the
+    /// previous one stay on the computer in a folder next to the synced one,
+    /// whose path is returned.
+    pub async fn switch_account(&self, engine: &SyncEngine) -> anyhow::Result<PathBuf> {
+        let _access = self.access.write().await;
+        if engine.auth_status() != AuthStatus::OtherAccount {
+            anyhow::bail!("the account has not changed");
+        }
+        if self.belongs_to_mount(engine).await? {
+            anyhow::bail!("stop yadisk-fuse.service first and wait half a minute");
+        }
+        if engine.is_working() || !self.in_sync.load(Ordering::SeqCst) {
+            anyhow::bail!("the folder is being synchronized, try again later");
+        }
+        let tree = indexed_tree(engine, &self.remote_root, &self.remote_root).await?;
+        for (path, entry) in &tree {
+            // Otherwise the only copy of the change may be in the cache.
+            if entry.dirty
+                && entry.item.item_type == ItemType::File
+                && !sync_path_for(&self.sync_root, path)?.exists()
+            {
+                anyhow::bail!("{path} is not in the folder yet, try again later");
+            }
+        }
+
+        let kept = free_name_next_to(&self.sync_root)?;
+        self.reset();
+        tokio::fs::rename(&self.sync_root, &kept)
+            .await
+            .context("failed to move the folder of the previous account")?;
+        tokio::fs::create_dir(&self.sync_root).await?;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        for (path, entry) in &tree {
+            // Empty placeholders would look like lost files.
+            let local = sync_path_for(&kept, path)?;
+            if entry.item.item_type == ItemType::File
+                && entry.state == Some(FileState::CloudOnly)
+                && !entry.dirty
+                && entry.item.size != Some(0)
+                && tokio::fs::symlink_metadata(&local)
+                    .await
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+            {
+                let _ = tokio::fs::remove_file(&local).await;
+            }
+        }
+        // Only copies: everything not uploaded is in the folder.
+        match tokio::fs::remove_dir_all(self.cache_root.join("disk:")).await {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                return Err(err).context("failed to clear the cache");
+            }
+            _ => {}
+        }
+        engine.start_over_with_current_account().await?;
+        Ok(kept)
+    }
+}
+
+fn free_name_next_to(folder: &Path) -> anyhow::Result<PathBuf> {
+    let name = folder
+        .file_name()
+        .context("the sync folder has no name")?
+        .to_string_lossy();
+    (1..1000)
+        .map(|number| match number {
+            1 => format!("{name} (previous account)"),
+            _ => format!("{name} (previous account {number})"),
+        })
+        .map(|name| folder.with_file_name(name))
+        .find(|path| path.symlink_metadata().is_err())
+        .context("no free name for the folder of the previous account")
 }
 
 /// Whether nothing is lost by removing the local copy.

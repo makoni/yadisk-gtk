@@ -57,6 +57,10 @@ pub enum EngineError {
     UnsupportedLocalEntry { path: String },
     #[error("{path} has changes that are not uploaded yet")]
     UnsyncedChanges { path: String },
+    #[error("signed in to another account")]
+    OtherAccount,
+    #[error("the server did not tell the account")]
+    UnknownAccount,
     #[error("token provider error: {0}")]
     TokenProvider(#[from] TokenProviderError),
 }
@@ -69,12 +73,17 @@ pub enum AuthStatus {
     Rejected,
     /// There may be a saved token, but it cannot be read.
     StorageUnavailable,
+    /// The index and the files belong to a different account.
+    OtherAccount,
 }
 
 pub struct SyncEngine {
     client: YadiskClient,
     token_provider: Option<Arc<AsyncMutex<TokenProvider>>>,
     auth_status: Mutex<AuthStatus>,
+    account: Mutex<AccountCheck>,
+    /// Held while the token is replaced or its account is checked.
+    sign_in_lock: AsyncMutex<()>,
     index: IndexStore,
     transfer: TransferClient,
     cache_root: PathBuf,
@@ -217,6 +226,8 @@ impl SyncEngine {
             client,
             token_provider: None,
             auth_status: Mutex::new(AuthStatus::SignedIn),
+            account: Mutex::new(AccountCheck::Unknown),
+            sign_in_lock: AsyncMutex::new(()),
             index,
             transfer: TransferClient::new(),
             cache_root,
@@ -251,7 +262,13 @@ impl SyncEngine {
     }
 
     pub fn auth_status(&self) -> AuthStatus {
-        *self.auth_status.lock().expect("auth status mutex poisoned")
+        let status = *self.auth_status.lock().expect("auth status mutex poisoned");
+        if status == AuthStatus::SignedIn
+            && matches!(self.account_check(), AccountCheck::Other { .. })
+        {
+            return AuthStatus::OtherAccount;
+        }
+        status
     }
 
     fn set_auth_status(&self, status: AuthStatus) {
@@ -259,11 +276,12 @@ impl SyncEngine {
     }
 
     /// Whether there is a token to work with. A refused one is still tried, in
-    /// case the server was wrong.
+    /// case the server was wrong. With the token of another account only local
+    /// work goes on.
     pub fn has_token(&self) -> bool {
         matches!(
             self.auth_status(),
-            AuthStatus::SignedIn | AuthStatus::Rejected
+            AuthStatus::SignedIn | AuthStatus::Rejected | AuthStatus::OtherAccount
         )
     }
 
@@ -286,6 +304,9 @@ impl SyncEngine {
         store: Arc<dyn TokenStore>,
     ) -> Result<(), EngineError> {
         if let Some(provider) = &self.token_provider {
+            let _signing_in = self.sign_in_lock.lock().await;
+            // First of all: a request that gets the new token checks this after.
+            self.set_account_check(AccountCheck::Unknown);
             let mut provider = provider.lock().await;
             provider.sign_in(state, store).await?;
             self.set_auth_status(AuthStatus::SignedIn);
@@ -317,6 +338,10 @@ impl SyncEngine {
 
     async fn resume_after_sign_in(&self) {
         self.refresh_disk_info_cache();
+        // Repeated before every listing if it fails now.
+        if let Err(err) = self.ensure_account().await {
+            eprintln!("[yadiskd] account is not confirmed: {err}");
+        }
         for result in [
             self.requeue_orphaned_work().await,
             self.retry_delayed_now().await,
@@ -412,10 +437,7 @@ impl SyncEngine {
             .await
         {
             Ok(info) => {
-                *self
-                    .disk_info_cache
-                    .lock()
-                    .expect("disk info mutex poisoned") = Some((info.clone(), Instant::now()));
+                self.remember_disk_info(info.clone());
                 Some(info)
             }
             Err(_) => self
@@ -425,6 +447,13 @@ impl SyncEngine {
                 .as_ref()
                 .map(|(info, _)| info.clone()),
         }
+    }
+
+    fn remember_disk_info(&self, info: DiskInfo) {
+        *self
+            .disk_info_cache
+            .lock()
+            .expect("disk info mutex poisoned") = Some((info, Instant::now()));
     }
 
     async fn max_upload_size(&self) -> Option<u64> {
@@ -453,12 +482,38 @@ impl SyncEngine {
             .expect("disk info mutex poisoned") = None;
     }
 
-    async fn call_with_fresh_client<T, F, Fut>(&self, mut call: F) -> Result<T, EngineError>
+    /// Sends a request on behalf of the account the index belongs to.
+    async fn call_with_fresh_client<T, F, Fut>(&self, call: F) -> Result<T, EngineError>
     where
         F: FnMut(YadiskClient) -> Fut,
         Fut: Future<Output = Result<T, yadisk_core::YadiskError>>,
     {
+        self.ensure_account().await?;
+        self.call(call, true).await
+    }
+
+    async fn call_unchecked<T, F, Fut>(&self, call: F) -> Result<T, EngineError>
+    where
+        F: FnMut(YadiskClient) -> Fut,
+        Fut: Future<Output = Result<T, yadisk_core::YadiskError>>,
+    {
+        self.call(call, false).await
+    }
+
+    async fn call<T, F, Fut>(&self, mut call: F, same_account: bool) -> Result<T, EngineError>
+    where
+        F: FnMut(YadiskClient) -> Fut,
+        Fut: Future<Output = Result<T, yadisk_core::YadiskError>>,
+    {
+        // The user may have signed in again since the account was checked.
+        let still_allowed = || {
+            if same_account && !self.is_account_confirmed() {
+                return Err(EngineError::UnknownAccount);
+            }
+            Ok(())
+        };
         let (client, token) = self.client_for_api(None).await?;
+        still_allowed()?;
         // Boxed: requests are large futures, and this one is nested everywhere.
         let mut result = Box::pin(call(client)).await;
         if self.token_provider.is_none() {
@@ -466,6 +521,7 @@ impl SyncEngine {
         }
         if is_token_rejected(&result) {
             let (retry_client, _) = self.client_for_api(Some(&token)).await?;
+            still_allowed()?;
             result = Box::pin(call(retry_client)).await;
             if is_token_rejected(&result) {
                 self.note_token_result(false);
@@ -518,6 +574,7 @@ fn is_cloud_space_low(total_space: u64, available_space: u64) -> bool {
 include!("engine_impl_core.rs");
 include!("engine_impl_ops.rs");
 include!("engine_impl_mount.rs");
+include!("engine_impl_account.rs");
 
 fn parse_modified(value: Option<&str>) -> Result<Option<i64>, time::error::Parse> {
     let Some(value) = value else {
@@ -600,7 +657,9 @@ fn classify_failure(err: &EngineError) -> FailureKind {
             }
         }
         // Signing in again makes these work.
-        EngineError::TokenProvider(_) => FailureKind::RetryUntilDone,
+        EngineError::TokenProvider(_) | EngineError::OtherAccount | EngineError::UnknownAccount => {
+            FailureKind::RetryUntilDone
+        }
         EngineError::Transfer(TransferError::Stalled) | EngineError::Index(_) => {
             FailureKind::RetryUntilDone
         }

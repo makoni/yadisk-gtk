@@ -232,6 +232,9 @@ fn localize_auth_message(message: &str) -> String {
         "token saved" => tr("Token saved"),
         "token rejected" => tr("Yandex rejected the saved token. Sign in again."),
         "token storage unavailable" => tr("Could not read the saved token. Unlock the keyring."),
+        "another account" => {
+            tr("The files here belong to another account. Synchronization is paused.")
+        }
         "token removed" => tr("Token removed"),
         "auth request cancelled" => tr("Authorization request cancelled"),
         other => other.to_string(),
@@ -245,6 +248,7 @@ fn localize_daemon_message(message: &str) -> String {
         "cloud space low" => tr("Cloud space is running low"),
         "network unavailable" => tr("Network unavailable"),
         "sync root unavailable" => tr("Sync root unavailable"),
+        "another account" => tr("Paused: another account is signed in"),
         "sync engine reported an error" => tr("Sync engine reported an error"),
         other => other.to_string(),
     }

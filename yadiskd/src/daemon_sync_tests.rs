@@ -992,3 +992,127 @@ fn recognizes_its_own_mount_only() {
     let covered = format!("{table}92 90 0:52 / /home/u/Yandex\\040Disk rw - tmpfs tmpfs rw\n");
     assert!(!is_mounted_in(&covered, Path::new("/home/u/Yandex Disk")));
 }
+
+struct AcceptingStore;
+
+impl TokenStore for AcceptingStore {
+    fn save(&self, _: &OAuthState) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+async fn sign_in(h: &Harness, uid: &'static str) {
+    h.disk.0.lock().unwrap().uid = Some(uid);
+    let state = OAuthState::from_access_token(format!("token of {uid}"));
+    h.engine
+        .sign_in(state, Arc::new(AcceptingStore))
+        .await
+        .unwrap();
+}
+
+/// Like `Harness::start`, but signed in to the account "1".
+async fn start_with_account(remote: &[(&str, Option<&[u8]>)]) -> Harness {
+    let mut h = Harness::start(remote).await;
+    let provider = TokenProvider::new(OAuthState::from_access_token("old"), None);
+    h.engine = SyncEngine::new(
+        YadiskClient::with_base_url(&h._server.uri(), "unused").unwrap(),
+        h.index.clone(),
+        h.cache.path().to_path_buf(),
+    )
+    .with_token_provider(Arc::new(AsyncMutex::new(provider)));
+    sign_in(&h, "1").await;
+    assert_eq!(h.engine.auth_status(), AuthStatus::SignedIn);
+    h
+}
+
+#[tokio::test]
+async fn files_of_two_accounts_are_never_mixed() {
+    let mut h = start_with_account(&[
+        ("disk:/Docs", None),
+        ("disk:/Docs/a.txt", Some(b"A")),
+        ("disk:/cloud.txt", Some(b"cloud")),
+    ])
+    .await;
+    h.download("disk:/Docs/a.txt").await;
+    h.engine.sign_out().await;
+
+    // The other Disk has a file with the same name.
+    let first = std::mem::take(&mut h.disk.0.lock().unwrap().entries);
+    h.disk
+        .0
+        .lock()
+        .unwrap()
+        .put("disk:/cloud.txt", Some(b"other"));
+    sign_in(&h, "2").await;
+    assert_eq!(h.engine.auth_status(), AuthStatus::OtherAccount);
+    let requests = h.disk.0.lock().unwrap().log.len();
+    std::fs::write(h.local("Docs/a.txt"), b"edited").unwrap();
+    std::fs::write(h.local("new.txt"), b"new").unwrap();
+    for _ in 0..3 {
+        h.events().await;
+        h.work().await;
+        let listing = h.engine.sync_directory_incremental("disk:/").await;
+        assert!(matches!(listing, Err(EngineError::OtherAccount)));
+        h.materialize().await;
+    }
+    assert_eq!(h.remote(), [file("disk:/cloud.txt", b"other")]);
+    assert_eq!(h.disk.0.lock().unwrap().log.len(), requests);
+    assert!(h.local("cloud.txt").exists());
+
+    // Back to the first account: everything goes on where it stopped.
+    h.engine.sign_out().await;
+    let second = std::mem::replace(&mut h.disk.0.lock().unwrap().entries, first);
+    sign_in(&h, "1").await;
+    h.settle().await;
+    let first_content = [
+        dir("disk:/Docs"),
+        file("disk:/Docs/a.txt", b"edited"),
+        file("disk:/cloud.txt", b"cloud"),
+        file("disk:/new.txt", b"new"),
+    ];
+    assert_eq!(h.remote(), first_content);
+
+    // The user decides to go on with the second one.
+    let folder = folder(&h);
+    folder.in_sync.store(true, Ordering::SeqCst);
+    folder.switch_account(&h.engine).await.unwrap_err();
+    std::fs::write(h.local("new.txt"), b"not uploaded").unwrap();
+    h.engine.sign_out().await;
+    h.disk.0.lock().unwrap().entries = second;
+    sign_in(&h, "2").await;
+    h.watcher = None;
+    let kept = folder.switch_account(&h.engine).await.unwrap();
+    assert_eq!(h.engine.auth_status(), AuthStatus::SignedIn);
+    assert_eq!(std::fs::read(kept.join("Docs/a.txt")).unwrap(), b"edited");
+    assert_eq!(
+        std::fs::read(kept.join("new.txt")).unwrap(),
+        b"not uploaded"
+    );
+    assert!(!kept.join("cloud.txt").exists(), "an empty placeholder");
+    h.while_stopped(|_| {}).await;
+    h.settle().await;
+    h.download("disk:/cloud.txt").await;
+    assert_eq!(h.remote(), [file("disk:/cloud.txt", b"other")]);
+    assert_eq!(std::fs::read(h.local("cloud.txt")).unwrap(), b"other");
+    assert_eq!(std::fs::read_dir(h.sync.path()).unwrap().count(), 1);
+    assert!(h.remote_trash().is_empty());
+    std::fs::remove_dir_all(kept).unwrap();
+}
+
+#[tokio::test]
+async fn nothing_is_sent_while_the_account_is_not_confirmed() {
+    let h = start_with_account(&[("disk:/a.txt", Some(b"A"))]).await;
+    h.engine.sign_out().await;
+    h.fail("GET /v1/disk ", Some(503));
+    sign_in(&h, "2").await;
+    h.engine.remove_path("disk:/a.txt").await.unwrap();
+    h.work().await;
+    assert!(h.engine.sync_directory_incremental("disk:/").await.is_err());
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"A")]);
+    // The right account after all.
+    h.disk.0.lock().unwrap().uid = Some("1");
+    h.fail("GET /v1/disk ", None);
+    h.poll().await;
+    h.work().await;
+    assert!(h.remote().is_empty());
+}
