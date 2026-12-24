@@ -18,6 +18,7 @@ use yadisk_integrations::ids::{
 use zbus::{interface, object_server::SignalEmitter};
 
 use crate::daemon::SyncFolder;
+use crate::oauth_app::OAuthApp;
 use crate::storage::{OAuthState, TokenStorage};
 use crate::sync::engine::AuthStatus;
 use crate::sync::engine::EngineError;
@@ -306,13 +307,12 @@ impl ControlDbusService {
     }
 
     fn oauth_client_from_env() -> Result<(OAuthClient, String), zbus::fdo::Error> {
-        let client_id = std::env::var("YADISK_CLIENT_ID")
-            .map_err(|_| zbus::fdo::Error::Failed("YADISK_CLIENT_ID is missing".to_string()))?;
-        let client_secret = std::env::var("YADISK_CLIENT_SECRET")
-            .map_err(|_| zbus::fdo::Error::Failed("YADISK_CLIENT_SECRET is missing".to_string()))?;
-        let oauth_client = OAuthClient::new(client_id.clone(), client_secret)
+        let app = OAuthApp::configured()
+            .ok_or_else(|| zbus::fdo::Error::Failed("YADISK_CLIENT_ID is missing".to_string()))?;
+        let oauth_client = app
+            .client()
             .map_err(|err| zbus::fdo::Error::Failed(format!("oauth client init failed: {err}")))?;
-        Ok((oauth_client, client_id))
+        Ok((oauth_client, app.client_id))
     }
 
     fn oauth_redirect_uri_from_env() -> Option<String> {

@@ -20,7 +20,7 @@ pub struct OAuthClient {
     http: Client,
     base_url: Url,
     client_id: String,
-    client_secret: String,
+    client_secret: Option<String>,
 }
 
 impl OAuthClient {
@@ -29,6 +29,20 @@ impl OAuthClient {
         client_secret: impl Into<String>,
     ) -> Result<Self, OAuthError> {
         Self::with_base_url(DEFAULT_BASE_URL, client_id, client_secret)
+    }
+
+    /// An application without a secret. The code exchange then needs PKCE.
+    pub fn public(client_id: impl Into<String>) -> Result<Self, OAuthError> {
+        Self::public_with_base_url(DEFAULT_BASE_URL, client_id)
+    }
+
+    pub fn public_with_base_url(
+        base_url: &str,
+        client_id: impl Into<String>,
+    ) -> Result<Self, OAuthError> {
+        let mut client = Self::with_base_url(base_url, client_id, "")?;
+        client.client_secret = None;
+        Ok(client)
     }
 
     pub fn with_base_url(
@@ -44,7 +58,7 @@ impl OAuthClient {
             http,
             base_url: Url::parse(base_url)?,
             client_id: client_id.into(),
-            client_secret: client_secret.into(),
+            client_secret: Some(client_secret.into()),
         })
     }
 
@@ -89,8 +103,10 @@ impl OAuthClient {
             ("grant_type", "authorization_code"),
             ("code", code),
             ("client_id", &self.client_id),
-            ("client_secret", &self.client_secret),
         ];
+        if let Some(client_secret) = &self.client_secret {
+            form.push(("client_secret", client_secret));
+        }
         if let Some(redirect_uri) = redirect_uri {
             form.push(("redirect_uri", redirect_uri));
         }
@@ -121,8 +137,10 @@ impl OAuthClient {
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
             ("client_id", &self.client_id),
-            ("client_secret", &self.client_secret),
         ];
+        if let Some(client_secret) = &self.client_secret {
+            form.push(("client_secret", client_secret));
+        }
         if let Some(scope) = scope {
             form.push(("scope", scope));
         }

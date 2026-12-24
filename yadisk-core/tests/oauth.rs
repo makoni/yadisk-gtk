@@ -111,3 +111,27 @@ fn oauth_token_debug_redacts_credentials() {
     assert!(debug_output.contains("bearer"));
     assert!(debug_output.contains("disk:read"));
 }
+
+#[tokio::test]
+async fn application_without_a_secret_does_not_send_one() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "token",
+            "token_type": "bearer"
+        })))
+        .mount(&server)
+        .await;
+    let client = OAuthClient::public_with_base_url(&server.uri(), "client-id").unwrap();
+    client
+        .exchange_code("code", None, Some("verifier"))
+        .await
+        .unwrap();
+    client.refresh_token("refresh", None).await.unwrap();
+    for request in server.received_requests().await.unwrap() {
+        let body = String::from_utf8(request.body).unwrap();
+        assert!(body.contains("client_id=client-id"));
+        assert!(!body.contains("client_secret"));
+    }
+}

@@ -167,9 +167,7 @@ async fn wait_for_token_storage(engine: Arc<SyncEngine>, shutdown: CancellationT
 }
 
 fn oauth_client_from_env() -> Option<yadisk_core::OAuthClient> {
-    let client_id = std::env::var("YADISK_CLIENT_ID").ok()?;
-    let client_secret = std::env::var("YADISK_CLIENT_SECRET").ok()?;
-    yadisk_core::OAuthClient::new(client_id, client_secret).ok()
+    crate::oauth_app::OAuthApp::configured()?.client().ok()
 }
 
 #[cfg(test)]
