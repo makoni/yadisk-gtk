@@ -368,8 +368,10 @@ impl IndexStore {
         Ok(result.last_insert_rowid())
     }
 
+    /// Drops queued work for a path. Queued moves stay: the remote file still has
+    /// its old name until they run, so later operations depend on them.
     pub async fn delete_ops_for_path(&self, path: &str) -> Result<(), IndexError> {
-        sqlx::query("DELETE FROM ops_queue WHERE path = ?1")
+        sqlx::query("DELETE FROM ops_queue WHERE path = ?1 AND kind != 'move'")
             .bind(path)
             .execute(&self.pool)
             .await?;
@@ -418,7 +420,7 @@ impl IndexStore {
                     last_success_at: None,
                     last_error_at: Some(now),
                     last_accessed: None,
-                    dirty: true,
+                    dirty: matches!(op.kind, OperationKind::Upload | OperationKind::Mkdir),
                 },
             )
             .await?;
@@ -426,11 +428,139 @@ impl IndexStore {
         Ok(())
     }
 
+    pub async fn has_op(&self, kind: OperationKind, path: &str) -> Result<bool, IndexError> {
+        let row = sqlx::query("SELECT 1 FROM ops_queue WHERE kind = ?1 AND path = ?2")
+            .bind(operation_kind_as_str(&kind))
+            .bind(path)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn has_pending_move(&self) -> Result<bool, IndexError> {
+        let row = sqlx::query("SELECT 1 FROM ops_queue WHERE kind = 'move' LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    /// Queues a move without merging it into another one with the same target.
+    /// Moves must all run, in order; the real paths live in the payload and
+    /// `path` is only a unique key.
+    pub async fn enqueue_move_op(&self, op: &Operation) -> Result<i64, IndexError> {
+        let mut op = op.clone();
+        op.path = self.unique_move_key(&op.path).await?;
+        self.enqueue_op(&op).await
+    }
+
+    /// Puts a move back at the head of the queue. `dequeue_op` holds everything
+    /// else until `retry_at`, because later operations use the new paths.
+    pub async fn requeue_move(&self, op: &Operation, retry_at: i64) -> Result<(), IndexError> {
+        let key = self.unique_move_key(&op.path).await?;
+        sqlx::query(
+            "INSERT INTO ops_queue (id, kind, path, payload, attempt, retry_at, priority)
+             VALUES (
+                (SELECT COALESCE(MIN(id), 1) - 1 FROM ops_queue),
+                'move', ?1, ?2, ?3, ?4, ?5
+             )",
+        )
+        .bind(key)
+        .bind(&op.payload)
+        .bind(op.attempt.saturating_add(1))
+        .bind(retry_at)
+        .bind(op.priority)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn unique_move_key(&self, path: &str) -> Result<String, IndexError> {
+        let mut key = path.to_string();
+        let mut suffix = 0u32;
+        while self.has_op(OperationKind::Move, &key).await? {
+            suffix += 1;
+            key = format!("{path}#{suffix}");
+        }
+        Ok(key)
+    }
+
+    /// Renames an indexed item with everything below it, together with queued
+    /// uploads, downloads and folder creations. Anything already indexed at the
+    /// target is replaced. Queued moves and deletes keep their paths: they run
+    /// before this rename reaches the server.
+    pub async fn relocate_tree(&self, from: &str, to: &str) -> Result<(), IndexError> {
+        let from = from.trim_end_matches('/');
+        let to = to.trim_end_matches('/');
+        let from_children = like_pattern_for_prefix(from);
+        let to_children = like_pattern_for_prefix(to);
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query("DELETE FROM items WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'")
+            .bind(to)
+            .bind(&to_children)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM ops_queue WHERE kind IN ('upload', 'download', 'mkdir') AND (path = ?1 OR path LIKE ?2 ESCAPE '\\')")
+        .bind(to)
+        .bind(&to_children)
+        .execute(&mut *tx)
+        .await?;
+
+        let rows = sqlx::query(
+            "SELECT id, path FROM items WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+        )
+        .bind(from)
+        .bind(&from_children)
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            let path: String = row.try_get("path")?;
+            // LIKE ignores ASCII case, paths do not.
+            let Some(new_path) = relocated_path(&path, from, to) else {
+                continue;
+            };
+            let (parent, name) = split_parent(&new_path);
+            sqlx::query("UPDATE items SET path = ?1, parent_path = ?2, name = ?3 WHERE id = ?4")
+                .bind(&new_path)
+                .bind(parent)
+                .bind(name)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let rows = sqlx::query("SELECT id, path FROM ops_queue WHERE kind IN ('upload', 'download', 'mkdir') AND (path = ?1 OR path LIKE ?2 ESCAPE '\\')")
+        .bind(from)
+        .bind(&from_children)
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            let path: String = row.try_get("path")?;
+            let Some(new_path) = relocated_path(&path, from, to) else {
+                continue;
+            };
+            sqlx::query("UPDATE ops_queue SET path = ?1 WHERE id = ?2")
+                .bind(new_path)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn dequeue_op(&self) -> Result<Option<Operation>, IndexError> {
         let row = sqlx::query(
             "SELECT id, kind, path, payload, attempt, retry_at, priority
              FROM ops_queue
-             WHERE retry_at IS NULL OR retry_at <= CAST(strftime('%s','now') AS INTEGER)
+             WHERE (retry_at IS NULL OR retry_at <= CAST(strftime('%s','now') AS INTEGER))
+                AND NOT EXISTS (
+                    SELECT 1 FROM ops_queue
+                    WHERE kind = 'move'
+                        AND retry_at > CAST(strftime('%s','now') AS INTEGER)
+                )
              ORDER BY priority DESC, id ASC
              LIMIT 1",
         )

@@ -683,9 +683,15 @@ async fn materialize_creates_placeholder_tree_from_index() {
 
     let client = YadiskClient::with_base_url("http://127.0.0.1:9", "token").unwrap();
     let engine = SyncEngine::new(client, index, sync_dir.path().to_path_buf());
-    let count = materialize_sync_tree(&engine, sync_dir.path(), sync_dir.path(), "/")
-        .await
-        .unwrap();
+    let count = materialize_sync_tree(
+        &engine,
+        sync_dir.path(),
+        sync_dir.path(),
+        "/",
+        &mut MaterializeHistory::default(),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(count, 2);
     assert!(
@@ -736,9 +742,15 @@ async fn materialize_copies_cached_file_to_sync_tree() {
 
     let client = YadiskClient::with_base_url("http://127.0.0.1:9", "token").unwrap();
     let engine = SyncEngine::new(client, index, cache_dir.path().to_path_buf());
-    materialize_sync_tree(&engine, sync_dir.path(), cache_dir.path(), "/")
-        .await
-        .unwrap();
+    materialize_sync_tree(
+        &engine,
+        sync_dir.path(),
+        cache_dir.path(),
+        "/",
+        &mut MaterializeHistory::default(),
+    )
+    .await
+    .unwrap();
 
     let local = sync_dir.path().join("Docs/A.txt");
     assert_eq!(tokio::fs::read(local).await.unwrap(), b"hello");
@@ -810,9 +822,15 @@ async fn materialize_updates_existing_files_for_state_transitions() {
 
     let client = YadiskClient::with_base_url("http://127.0.0.1:9", "token").unwrap();
     let engine = SyncEngine::new(client, index, cache_dir.path().to_path_buf());
-    materialize_sync_tree(&engine, sync_dir.path(), cache_dir.path(), "/")
-        .await
-        .unwrap();
+    materialize_sync_tree(
+        &engine,
+        sync_dir.path(),
+        cache_dir.path(),
+        "/",
+        &mut MaterializeHistory::default(),
+    )
+    .await
+    .unwrap();
 
     let cloud_meta = tokio::fs::metadata(local_docs.join("CloudOnly.txt"))
         .await
@@ -856,9 +874,15 @@ async fn materialize_skips_missing_syncing_files() {
 
     let client = YadiskClient::with_base_url("http://127.0.0.1:9", "token").unwrap();
     let engine = SyncEngine::new(client, index, cache_dir.path().to_path_buf());
-    materialize_sync_tree(&engine, sync_dir.path(), cache_dir.path(), "/")
-        .await
-        .unwrap();
+    materialize_sync_tree(
+        &engine,
+        sync_dir.path(),
+        cache_dir.path(),
+        "/",
+        &mut MaterializeHistory::default(),
+    )
+    .await
+    .unwrap();
 
     assert!(
         tokio::fs::metadata(sync_dir.path().join("Docs/Deleting.txt"))

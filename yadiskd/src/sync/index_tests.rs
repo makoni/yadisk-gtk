@@ -260,7 +260,7 @@ async fn requeue_increments_attempt_and_sets_retry_at() {
         .unwrap();
 
     let op = Operation {
-        kind: OperationKind::Download,
+        kind: OperationKind::Upload,
         path: "/Docs/A.txt".into(),
         payload: None,
         attempt: 0,

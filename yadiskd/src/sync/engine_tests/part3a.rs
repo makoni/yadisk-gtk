@@ -181,7 +181,7 @@
         Mock::given(method("DELETE"))
             .and(path("/v1/disk/resources"))
             .and(query_param("path", "disk:/Docs/Delete.txt"))
-            .and(query_param("permanently", "true"))
+            .and(query_param_is_missing("permanently"))
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;
@@ -225,7 +225,7 @@
         Mock::given(method("DELETE"))
             .and(path("/v1/disk/resources"))
             .and(query_param("path", "disk:/Docs/Race.txt"))
-            .and(query_param("permanently", "true"))
+            .and(query_param_is_missing("permanently"))
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;
@@ -275,7 +275,7 @@
         Mock::given(method("DELETE"))
             .and(path("/v1/disk/resources"))
             .and(query_param("path", "disk:/Docs/InFlight.txt"))
-            .and(query_param("permanently", "true"))
+            .and(query_param_is_missing("permanently"))
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;

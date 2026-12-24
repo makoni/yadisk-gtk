@@ -319,7 +319,16 @@ impl SyncEngine {
             Ok(()) => {}
             Err(TransferError::Cancelled) => {
                 self.index
-                    .set_state(item.id, FileState::Cached, true, None)
+                    .set_state_with_meta(
+                        item.id,
+                        FileState::Cached,
+                        true,
+                        None,
+                        StateMeta {
+                            dirty: true,
+                            ..StateMeta::default()
+                        },
+                    )
                     .await?;
                 return Ok(());
             }
@@ -455,13 +464,21 @@ impl SyncEngine {
             return self.execute_upload(&payload.path).await;
         }
         let link = if payload.action == "copy" {
-            self.client
-                .copy_resource(&payload.from, &payload.path, payload.overwrite)
-                .await?
+            let payload = &payload;
+            self.call_with_fresh_client(|client| async move {
+                client
+                    .copy_resource(&payload.from, &payload.path, payload.overwrite)
+                    .await
+            })
+            .await?
         } else {
-            self.client
-                .move_resource(&payload.from, &payload.path, payload.overwrite)
-                .await?
+            let payload = &payload;
+            self.call_with_fresh_client(|client| async move {
+                client
+                    .move_resource(&payload.from, &payload.path, payload.overwrite)
+                    .await
+            })
+            .await?
         };
         if let Some(link) = link {
             self.wait_for_operation(link.href.as_str()).await?;
@@ -508,6 +525,46 @@ impl SyncEngine {
             }
             if payload.action != "copy" {
                 self.index.delete_item_by_path(&payload.from).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Repeats on the server a rename the index already contains.
+    async fn execute_relocated_move(&self, payload: &MovePayload) -> Result<(), EngineError> {
+        let (from, to) = (payload.from.as_str(), payload.path.as_str());
+        let moved = self
+            .call_with_fresh_client(|client| async move {
+                client.move_resource(from, to, payload.overwrite).await
+            })
+            .await;
+        match moved {
+            Ok(Some(link)) => return self.wait_for_operation(link.href.as_str()).await,
+            Ok(None) => return Ok(()),
+            Err(err) if is_not_found(&err) => {}
+            Err(err) => return Err(err),
+        }
+
+        // No source on the server. Either an earlier attempt succeeded and its
+        // response was lost, or the source never got there.
+        match self
+            .call_with_fresh_client(|client| async move { client.get_resource(to).await })
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(err) if is_not_found(&err) => {}
+            Err(err) => return Err(err),
+        }
+        for item in self.index.list_items_by_prefix(to).await? {
+            if item.item_type == ItemType::Dir {
+                self.enqueue_mkdir(&item.path).await?;
+            } else if self
+                .index
+                .get_state(item.id)
+                .await?
+                .is_some_and(|state| state.dirty || matches!(state.state, FileState::Cached))
+            {
+                self.enqueue_upload(&item.path).await?;
             }
         }
         Ok(())

@@ -397,7 +397,7 @@ impl DaemonRuntime {
         let materialize_handle = tokio::spawn(async move {
             let mut initial_logged = false;
             let mut materialize_enabled = true;
-            let mut previous_materialized_paths: HashSet<PathBuf> = HashSet::new();
+            let mut history = MaterializeHistory::default();
             loop {
                 if shutdown_materialize.is_cancelled() {
                     break;
@@ -419,7 +419,7 @@ impl DaemonRuntime {
                 }
                 if materialize_refresh_requested_materialize.swap(false, Ordering::SeqCst) {
                     initial_logged = false;
-                    previous_materialized_paths.clear();
+                    history = MaterializeHistory::default();
                     local_events_enabled_materialize.store(false, Ordering::SeqCst);
                 }
                 match materialize_sync_tree(
@@ -427,6 +427,7 @@ impl DaemonRuntime {
                     &materialize_sync_root,
                     &materialize_cache_root,
                     &materialize_remote_root,
+                    &mut history,
                 )
                 .await
                 {
@@ -439,10 +440,11 @@ impl DaemonRuntime {
                         .await
                         {
                             Ok(current_paths) => {
+                                let removable = history.finish_pass(current_paths);
                                 if initial_logged
                                     && let Err(err) = prune_removed_materialized_paths(
-                                        &previous_materialized_paths,
-                                        &current_paths,
+                                        &removable,
+                                        &history.materialized,
                                         &materialize_sync_root,
                                         &materialize_cache_root,
                                     )
@@ -450,7 +452,6 @@ impl DaemonRuntime {
                                 {
                                     eprintln!("[yadiskd] materialize prune error: {err}");
                                 }
-                                previous_materialized_paths = current_paths;
                             }
                             Err(err) => {
                                 eprintln!("[yadiskd] materialize metadata collection error: {err}")
@@ -744,58 +745,15 @@ impl DaemonRuntime {
                     if !sync_root_available_local.load(Ordering::SeqCst) {
                         continue;
                     }
-                    let event = normalize_local_event_for_remote_root(event, &local_remote_root);
-                    if should_ignore_local_event(&event) {
-                        continue;
-                    }
-                    match &event {
-                        LocalEvent::Upload { path } => {
-                            if should_skip_local_upload_event(
-                                &engine_for_local,
-                                &local_sync_root,
-                                &local_cache_root,
-                                path,
-                            )
-                            .await
-                            {
-                                continue;
-                            }
-                            let Some(fp) = upload_fingerprint(&local_sync_root, path).await else {
-                                continue;
-                            };
-                            if !should_process_upload_event(&mut seen_uploads, path, fp) {
-                                continue;
-                            }
-                        }
-                        LocalEvent::Delete { path } => {
-                            if engine_for_local
-                                .state_for_path(path)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_none()
-                            {
-                                continue;
-                            }
-                            seen_uploads.remove(path);
-                        }
-                        LocalEvent::Move { from, to } => {
-                            if let Some(fp) = seen_uploads.remove(from) {
-                                seen_uploads.insert(to.clone(), fp);
-                            }
-                        }
-                        LocalEvent::Mkdir { .. } => {}
-                    }
-                    eprintln!("[yadiskd] local event: {:?}", event);
-                    if let Err(err) =
-                        mirror_local_event_to_cache(&local_sync_root, &local_cache_root, &event)
-                            .await
-                    {
-                        eprintln!("[yadiskd] local cache mirror error: {err}");
-                    }
-                    if let Err(err) = engine_for_local.ingest_local_event(event).await {
-                        eprintln!("[yadiskd] local ingest error: {err}");
-                    }
+                    handle_local_event(
+                        &engine_for_local,
+                        &local_sync_root,
+                        &local_cache_root,
+                        &local_remote_root,
+                        &mut seen_uploads,
+                        event,
+                    )
+                    .await;
                 }
             }))
         } else {
@@ -867,3 +825,7 @@ include!("daemon_helpers.rs");
 #[cfg(test)]
 #[path = "daemon_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "daemon_sync_tests.rs"]
+mod sync_tests;

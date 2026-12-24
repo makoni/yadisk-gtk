@@ -168,6 +168,19 @@ fn prefix_variants(prefix: &str) -> [String; 2] {
     [prefix.to_string(), prefix.to_string()]
 }
 
+fn relocated_path(path: &str, from: &str, to: &str) -> Option<String> {
+    let rest = path.strip_prefix(from)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| format!("{to}{rest}"))
+}
+
+fn split_parent(path: &str) -> (Option<&str>, &str) {
+    match path.rsplit_once('/') {
+        Some(("", name)) => (Some("/"), name),
+        Some((parent, name)) => (Some(parent), name),
+        None => (None, path),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateRecord {
     pub item_id: i64,
