@@ -192,50 +192,27 @@ fn network_availability_switches_for_online_and_offline_errors() {
 }
 
 #[test]
-fn signal_snapshot_is_replayed_after_emit_failure() {
-    let known_states = HashMap::from([("/Docs/A.txt".to_string(), "cached")]);
-    let current_states = HashMap::from([("/Docs/A.txt".to_string(), "cached")]);
-
-    assert!(should_force_signal_snapshot(
-        false,
-        &known_states,
-        &current_states
-    ));
-    assert!(!should_force_signal_snapshot(
-        true,
-        &known_states,
-        &current_states
-    ));
-}
-
-#[test]
-fn signal_snapshot_is_replayed_when_previous_snapshot_is_incomplete() {
-    let known_states = HashMap::from([("/Docs/A.txt".to_string(), "cached")]);
-    let current_states = HashMap::from([
-        ("/Docs/A.txt".to_string(), "cached"),
-        ("/Docs/B.txt".to_string(), "cloud_only"),
+fn only_changed_states_are_reported() {
+    let reported = HashMap::from([
+        ("/same".to_string(), "cached"),
+        ("/changed".to_string(), "syncing"),
+        ("/gone".to_string(), "cached"),
     ]);
-
-    assert!(should_force_signal_snapshot(
-        true,
-        &known_states,
-        &current_states
-    ));
-}
-
-#[test]
-fn signal_snapshot_is_not_replayed_when_previous_snapshot_matches() {
-    let known_states = HashMap::from([
-        ("/Docs/A.txt".to_string(), "cached"),
-        ("/Docs/B.txt".to_string(), "cloud_only"),
+    let current = HashMap::from([
+        ("/same".to_string(), "cached"),
+        ("/changed".to_string(), "cached"),
+        ("/new".to_string(), "cloud_only"),
     ]);
-    let current_states = known_states.clone();
-
-    assert!(!should_force_signal_snapshot(
-        true,
-        &known_states,
-        &current_states
-    ));
+    let mut changes = changed_states(&reported, &current);
+    changes.sort();
+    assert_eq!(
+        changes,
+        [
+            ("/changed".to_string(), "cached"),
+            ("/gone".to_string(), "unknown"),
+            ("/new".to_string(), "cloud_only"),
+        ]
+    );
 }
 
 #[test]

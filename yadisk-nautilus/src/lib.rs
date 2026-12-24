@@ -1,20 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use thiserror::Error;
 use yadisk_integrations::i18n::{sync_with_saved_language, tr};
-use yadisk_integrations::ids::{
-    DBUS_ERROR_INVALID_PATH, DBUS_ERROR_NOT_FOUND, DBUS_INTERFACE_SYNC, DBUS_NAME_SYNC,
-    DBUS_OBJECT_PATH_SYNC,
-};
-use zbus::Message;
-use zbus::blocking::{
-    Connection, Proxy, connection::Builder as ConnectionBuilder, proxy::SignalIterator,
-};
+use yadisk_integrations::ids::{DBUS_INTERFACE_SYNC, DBUS_NAME_SYNC, DBUS_OBJECT_PATH_SYNC};
+use zbus::blocking::{Connection, connection::Builder as ConnectionBuilder, fdo::DBusProxy};
+use zbus::blocking::{MessageIterator, Proxy};
+use zbus::{MatchRule, Message, message::Type as MessageType};
 
-const SYNC_DBUS_TIMEOUT: Duration = Duration::from_secs(2);
+/// Calls are made from background threads only, so a slow answer is harmless.
+const SYNC_DBUS_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncUiState {
@@ -26,19 +22,15 @@ pub enum SyncUiState {
 }
 
 impl SyncUiState {
-    pub fn from_dbus(value: &str) -> Self {
+    /// Returns `None` for files the daemon does not know.
+    pub fn from_dbus(value: &str) -> Option<Self> {
         match value {
-            "cloud_only" => Self::CloudOnly,
-            "cached" => Self::Cached,
-            "partial" => Self::Partial,
-            "syncing" => Self::Syncing,
-            "error" => Self::Error,
-            other => {
-                eprintln!(
-                    "[yadisk-nautilus] unknown sync state from D-Bus: {other:?}, defaulting to CloudOnly"
-                );
-                Self::CloudOnly
-            }
+            "cloud_only" => Some(Self::CloudOnly),
+            "cached" => Some(Self::Cached),
+            "partial" => Some(Self::Partial),
+            "syncing" => Some(Self::Syncing),
+            "error" => Some(Self::Error),
+            _ => None,
         }
     }
 
@@ -66,7 +58,6 @@ impl SyncUiState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NautilusAction {
-    SaveOffline,
     RemoveOfflineCopy,
     DownloadNow,
     RetrySync,
@@ -75,7 +66,6 @@ pub enum NautilusAction {
 impl NautilusAction {
     pub fn id(self) -> &'static str {
         match self {
-            Self::SaveOffline => "save_offline",
             Self::RemoveOfflineCopy => "remove_offline_copy",
             Self::DownloadNow => "download_now",
             Self::RetrySync => "retry_sync",
@@ -85,56 +75,11 @@ impl NautilusAction {
     pub fn label(self) -> String {
         sync_with_saved_language();
         match self {
-            Self::SaveOffline => tr("Save Offline"),
             Self::RemoveOfflineCopy => tr("Remove Offline Copy"),
             Self::DownloadNow => tr("Download"),
             Self::RetrySync => tr("Retry Sync"),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MenuItemSpec {
-    pub id: &'static str,
-    pub label: String,
-    pub action: NautilusAction,
-    pub is_primary: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileUiInfo {
-    pub state: SyncUiState,
-    pub emblem: &'static str,
-    pub badge_label: String,
-    pub menu: Vec<MenuItemSpec>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConflictInfo {
-    pub id: u64,
-    pub path: String,
-    pub renamed_local: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FullStateSnapshot {
-    pub states: Vec<(String, SyncUiState)>,
-    pub conflicts: Vec<ConflictInfo>,
-}
-
-type RawFullStateSnapshot = (Vec<(String, String)>, Vec<(u64, String, String)>);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SyncSignalEvent {
-    StateChanged {
-        path: String,
-        state: SyncUiState,
-    },
-    ConflictAdded {
-        id: u64,
-        path: String,
-        renamed_local: String,
-    },
 }
 
 pub fn emblem_for_state(state: SyncUiState) -> &'static str {
@@ -158,42 +103,72 @@ pub fn visible_actions_for_state(state: SyncUiState) -> Vec<NautilusAction> {
         }
         SyncUiState::Cached => vec![NautilusAction::RemoveOfflineCopy],
         SyncUiState::Syncing => Vec::new(),
-        SyncUiState::Error => vec![NautilusAction::DownloadNow],
+        SyncUiState::Error => vec![NautilusAction::RetrySync],
     }
 }
 
-pub fn menu_for_state(state: SyncUiState) -> Vec<MenuItemSpec> {
-    visible_actions_for_state(state)
-        .into_iter()
-        .enumerate()
-        .map(|(idx, action)| MenuItemSpec {
-            id: action.id(),
-            label: action.label(),
-            action,
-            is_primary: idx == 0,
-        })
-        .collect()
+/// Actions for a selection. Each comes with the files it applies to, because the
+/// selected files may be in different states.
+pub fn menu_for_selection(
+    selection: &[(PathBuf, Option<SyncUiState>)],
+) -> Vec<(NautilusAction, Vec<PathBuf>)> {
+    [
+        NautilusAction::DownloadNow,
+        NautilusAction::RetrySync,
+        NautilusAction::RemoveOfflineCopy,
+    ]
+    .into_iter()
+    .filter_map(|action| {
+        let paths: Vec<_> = selection
+            .iter()
+            .filter(|(_, state)| {
+                state.is_some_and(|state| visible_actions_for_state(state).contains(&action))
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        (!paths.is_empty()).then_some((action, paths))
+    })
+    .collect()
 }
 
-pub fn remote_path_aliases(remote_path: &str) -> [String; 2] {
-    if let Some(rest) = remote_path.strip_prefix("disk:/") {
-        let suffix = rest.trim_start_matches('/');
-        return [remote_path.to_string(), format!("/{}", suffix)];
-    }
-    if let Some(rest) = remote_path.strip_prefix('/') {
-        return [remote_path.to_string(), format!("disk:/{}", rest)];
-    }
-    [remote_path.to_string(), remote_path.to_string()]
+/// States of all files as last reported by the daemon. Paths look like `/Docs/A`.
+#[derive(Debug, Default)]
+pub struct StateCache {
+    states: HashMap<String, SyncUiState>,
+    /// Files that were asked about, so that only these are refreshed.
+    shown: HashSet<String>,
 }
 
-pub fn state_cache_from_snapshot(states: &[(String, SyncUiState)]) -> HashMap<String, SyncUiState> {
-    let mut cache = HashMap::with_capacity(states.len() * 2);
-    for (path, state) in states {
-        for alias in remote_path_aliases(path) {
-            cache.insert(alias, *state);
+impl StateCache {
+    pub fn show(&mut self, path: &str) -> Option<SyncUiState> {
+        if !self.shown.contains(path) {
+            self.shown.insert(path.to_string());
         }
+        self.get(path)
     }
-    cache
+
+    pub fn get(&self, path: &str) -> Option<SyncUiState> {
+        self.states.get(path).copied()
+    }
+
+    /// Returns whether the file has to be drawn again.
+    pub fn set(&mut self, path: &str, state: Option<SyncUiState>) -> bool {
+        let previous = match state {
+            Some(state) => self.states.insert(path.to_string(), state),
+            None => self.states.remove(path),
+        };
+        previous != state && self.shown.contains(path)
+    }
+
+    /// Replaces all states and returns the files that have to be drawn again.
+    pub fn replace(&mut self, states: HashMap<String, SyncUiState>) -> Vec<String> {
+        let previous = std::mem::replace(&mut self.states, states);
+        self.shown
+            .iter()
+            .filter(|path| previous.get(*path) != self.states.get(*path))
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -202,12 +177,6 @@ pub enum ExtensionError {
     Dbus(#[from] zbus::Error),
     #[error("fdo error: {0}")]
     Fdo(#[from] zbus::fdo::Error),
-    #[error("path is outside sync root")]
-    OutsideSyncRoot,
-    #[error("unsupported signal payload: {0}")]
-    UnsupportedSignal(String),
-    #[error("empty remote candidate list")]
-    EmptyCandidates,
 }
 
 pub struct SyncDbusClient {
@@ -232,60 +201,25 @@ impl SyncDbusClient {
         )?)
     }
 
-    pub fn get_state(&self, remote_path: &str) -> Result<SyncUiState, ExtensionError> {
-        let proxy = self.proxy()?;
-        let state: String = proxy.call("GetState", &(remote_path))?;
-        Ok(SyncUiState::from_dbus(&state))
+    /// Whether the daemon runs. Unlike a call to it, this never starts it.
+    pub fn daemon_running(&self) -> Result<bool, ExtensionError> {
+        let name = DBUS_NAME_SYNC.try_into().map_err(zbus::Error::from)?;
+        Ok(DBusProxy::new(&self.connection)?.name_has_owner(name)?)
     }
 
-    pub fn get_full_state(&self) -> Result<FullStateSnapshot, ExtensionError> {
-        let proxy = self.proxy()?;
-        let (states, conflicts): RawFullStateSnapshot = proxy.call("GetFullState", &())?;
-        Ok(FullStateSnapshot {
-            states: states
-                .into_iter()
-                .map(|(path, state)| (path, SyncUiState::from_dbus(&state)))
-                .collect(),
-            conflicts: conflicts
-                .into_iter()
-                .map(|(id, path, renamed_local)| ConflictInfo {
-                    id,
-                    path,
-                    renamed_local,
-                })
-                .collect(),
-        })
+    pub fn sync_root(&self) -> Result<PathBuf, ExtensionError> {
+        let root: String = self.proxy()?.call("GetSyncRoot", &())?;
+        Ok(PathBuf::from(root))
     }
 
-    pub fn save_offline(&self, remote_path: &str) -> Result<(), ExtensionError> {
-        let proxy = self.proxy()?;
-        proxy.call_method("Pin", &(remote_path, true))?;
-        proxy.call_method("Download", &(remote_path))?;
-        Ok(())
-    }
-
-    pub fn download(&self, remote_path: &str) -> Result<(), ExtensionError> {
-        let proxy = self.proxy()?;
-        proxy.call_method("Download", &(remote_path))?;
-        Ok(())
-    }
-
-    pub fn pin(&self, remote_path: &str) -> Result<(), ExtensionError> {
-        let proxy = self.proxy()?;
-        proxy.call_method("Pin", &(remote_path, true))?;
-        Ok(())
-    }
-
-    pub fn remove_offline_copy(&self, remote_path: &str) -> Result<(), ExtensionError> {
-        let proxy = self.proxy()?;
-        proxy.call_method("Evict", &(remote_path))?;
-        Ok(())
-    }
-
-    pub fn retry(&self, remote_path: &str) -> Result<(), ExtensionError> {
-        let proxy = self.proxy()?;
-        proxy.call_method("Retry", &(remote_path))?;
-        Ok(())
+    pub fn full_state(&self) -> Result<HashMap<String, SyncUiState>, ExtensionError> {
+        type Conflicts = Vec<(u64, String, String)>;
+        let (states, _): (Vec<(String, String)>, Conflicts) =
+            self.proxy()?.call("GetFullState", &())?;
+        Ok(states
+            .into_iter()
+            .filter_map(|(path, state)| Some((slash_path(&path), SyncUiState::from_dbus(&state)?)))
+            .collect())
     }
 
     pub fn perform_action(
@@ -293,241 +227,100 @@ impl SyncDbusClient {
         remote_path: &str,
         action: NautilusAction,
     ) -> Result<(), ExtensionError> {
-        self.health_check()?;
-        match action {
-            NautilusAction::SaveOffline => self.save_offline(remote_path),
-            NautilusAction::RemoveOfflineCopy => self.remove_offline_copy(remote_path),
-            NautilusAction::DownloadNow => self.download(remote_path),
-            NautilusAction::RetrySync => self.retry(remote_path),
-        }
-    }
-
-    pub fn perform_action_with_fallback(
-        &self,
-        remote_candidates: &[String],
-        action: NautilusAction,
-    ) -> Result<(), ExtensionError> {
-        if remote_candidates.is_empty() {
-            return Err(ExtensionError::EmptyCandidates);
-        }
-        let mut last_err: Option<ExtensionError> = None;
-        for candidate in remote_candidates {
-            match self.perform_action(candidate, action) {
-                Ok(_) => return Ok(()),
-                Err(err) => {
-                    let retry = should_try_next_candidate(&err);
-                    last_err = Some(err);
-                    if !retry {
-                        break;
-                    }
-                }
-            }
-        }
-        Err(last_err.unwrap_or(ExtensionError::EmptyCandidates))
-    }
-
-    pub fn get_state_with_fallback(
-        &self,
-        remote_candidates: &[String],
-    ) -> Result<SyncUiState, ExtensionError> {
-        if remote_candidates.is_empty() {
-            return Err(ExtensionError::EmptyCandidates);
-        }
-        let mut last_err: Option<ExtensionError> = None;
-        for candidate in remote_candidates {
-            match self.get_state(candidate) {
-                Ok(state) => return Ok(state),
-                Err(err) => {
-                    let retry = should_try_next_candidate(&err);
-                    last_err = Some(err);
-                    if !retry {
-                        break;
-                    }
-                }
-            }
-        }
-        Err(last_err.unwrap_or(ExtensionError::EmptyCandidates))
-    }
-
-    pub fn health_check(&self) -> Result<(), ExtensionError> {
-        self.connection.call_method(
-            Some(DBUS_NAME_SYNC),
-            DBUS_OBJECT_PATH_SYNC,
-            Some("org.freedesktop.DBus.Peer"),
-            "Ping",
-            &(),
-        )?;
+        let method = match action {
+            NautilusAction::RemoveOfflineCopy => "Evict",
+            NautilusAction::DownloadNow => "Download",
+            NautilusAction::RetrySync => "Retry",
+        };
+        self.proxy()?.call_method(method, &(remote_path))?;
         Ok(())
-    }
-
-    pub fn subscribe_signals(&self) -> Result<SignalListener, ExtensionError> {
-        let proxy = self.proxy()?;
-        let iter = proxy.receive_all_signals()?;
-        Ok(SignalListener { iter })
     }
 }
 
-pub fn map_local_to_remote_candidates(
-    local_path: &Path,
-    sync_root: &Path,
-) -> Result<[String; 2], ExtensionError> {
-    let relative = local_path
-        .strip_prefix(sync_root)
-        .map_err(|_| ExtensionError::OutsideSyncRoot)?;
-    let suffix = relative.to_string_lossy().replace('\\', "/");
-    let normalized = suffix.trim_start_matches('/');
-    Ok([format!("disk:/{}", normalized), format!("/{}", normalized)])
+/// `disk:/Docs/A` and `/Docs/A` name the same file.
+pub fn slash_path(remote_path: &str) -> String {
+    let rest = remote_path.strip_prefix("disk:").unwrap_or(remote_path);
+    format!("/{}", rest.trim_start_matches('/'))
+}
+
+/// Returns `None` outside of the sync folder.
+pub fn map_local_to_remote(local_path: &Path, sync_root: &Path) -> Option<String> {
+    let relative = local_path.strip_prefix(sync_root).ok()?;
+    Some(format!("/{}", relative.to_str()?))
 }
 
 pub fn map_remote_to_local_path(remote_path: &str, sync_root: &Path) -> PathBuf {
-    let normalized = if let Some(rest) = remote_path.strip_prefix("disk:/") {
-        format!("/{}", rest.trim_start_matches('/'))
-    } else {
-        remote_path.to_string()
-    };
-    let mut local = PathBuf::from(sync_root);
-    for part in normalized.split('/').filter(|part| !part.is_empty()) {
-        local.push(part);
-    }
-    local
+    sync_root.join(slash_path(remote_path).trim_start_matches('/'))
 }
 
-fn should_try_next_candidate(err: &ExtensionError) -> bool {
-    match err {
-        ExtensionError::Dbus(zbus::Error::MethodError(_, detail, _)) => detail
-            .as_deref()
-            .is_some_and(is_retryable_lookup_error_detail),
-        ExtensionError::Dbus(zbus::Error::FDO(err)) => is_retryable_lookup_fdo_error(err),
-        ExtensionError::Fdo(err) => is_retryable_lookup_fdo_error(err),
-        ExtensionError::Dbus(
-            zbus::Error::InputOutput(_)
-            | zbus::Error::Failure(_)
-            | zbus::Error::Handshake(_)
-            | zbus::Error::InvalidReply
-            | zbus::Error::MissingField
-            | zbus::Error::Unsupported,
-        ) => false,
-        _ => true,
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonEvent {
+    Started,
+    Stopped,
+    StateChanged {
+        path: String,
+        state: Option<SyncUiState>,
+    },
 }
 
-fn is_retryable_lookup_fdo_error(err: &zbus::fdo::Error) -> bool {
-    matches!(err, zbus::fdo::Error::Failed(detail) if is_retryable_lookup_error_detail(detail))
+/// Reports what the daemon does, including its start and exit.
+pub struct DaemonEvents {
+    messages: MessageIterator,
 }
 
-fn is_retryable_lookup_error_detail(detail: &str) -> bool {
-    detail.contains(DBUS_ERROR_NOT_FOUND) || detail.contains(DBUS_ERROR_INVALID_PATH)
-}
-
-pub struct NautilusInfoProvider {
-    sync_root: PathBuf,
-    client: Arc<SyncDbusClient>,
-    cache: Mutex<HashMap<PathBuf, SyncUiState>>,
-}
-
-impl NautilusInfoProvider {
-    pub fn new(sync_root: PathBuf, client: Arc<SyncDbusClient>) -> Self {
-        Self {
-            sync_root,
-            client,
-            cache: Mutex::new(HashMap::new()),
-        }
+impl DaemonEvents {
+    pub fn subscribe() -> Result<Self, ExtensionError> {
+        let connection = Connection::session()?;
+        // Created first, so that no signal is lost.
+        let messages = MessageIterator::from(&connection);
+        let bus = DBusProxy::new(&connection)?;
+        bus.add_match_rule(
+            MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .sender(DBUS_NAME_SYNC)?
+                .interface(DBUS_INTERFACE_SYNC)?
+                .member("StateChanged")?
+                .build(),
+        )?;
+        bus.add_match_rule(
+            MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .sender("org.freedesktop.DBus")?
+                .member("NameOwnerChanged")?
+                .arg(0, DBUS_NAME_SYNC)?
+                .build(),
+        )?;
+        Ok(Self { messages })
     }
 
-    pub fn info_for_path(&self, local_path: &Path) -> Result<FileUiInfo, ExtensionError> {
-        let candidates = map_local_to_remote_candidates(local_path, &self.sync_root)?;
-        let state = self.client.get_state_with_fallback(&candidates)?;
-        self.cache
-            .lock()
-            .expect("cache lock poisoned")
-            .insert(local_path.to_path_buf(), state);
-        Ok(FileUiInfo {
-            state,
-            emblem: emblem_for_state(state),
-            badge_label: state.badge_label(),
-            menu: menu_for_state(state),
-        })
-    }
-
-    pub fn apply_signal(&self, event: &SyncSignalEvent) {
-        if let SyncSignalEvent::StateChanged { path, state } = event {
-            let local = map_remote_to_local_path(path, &self.sync_root);
-            self.cache
-                .lock()
-                .expect("cache lock poisoned")
-                .insert(local, *state);
-        }
+    /// Blocks until something happens. `None` means that the bus is gone.
+    pub fn next_event(&mut self) -> Option<DaemonEvent> {
+        self.messages
+            .by_ref()
+            .map_while(Result::ok)
+            .find_map(|message| parse_daemon_event(&message))
     }
 }
 
-pub struct NautilusMenuProvider {
-    sync_root: PathBuf,
-    client: Arc<SyncDbusClient>,
-}
-
-impl NautilusMenuProvider {
-    pub fn new(sync_root: PathBuf, client: Arc<SyncDbusClient>) -> Self {
-        Self { sync_root, client }
-    }
-
-    pub fn menu_for_path(&self, local_path: &Path) -> Result<Vec<MenuItemSpec>, ExtensionError> {
-        let candidates = map_local_to_remote_candidates(local_path, &self.sync_root)?;
-        let state = self.client.get_state_with_fallback(&candidates)?;
-        Ok(menu_for_state(state))
-    }
-
-    pub fn activate_action(
-        &self,
-        local_path: &Path,
-        action: NautilusAction,
-    ) -> Result<(), ExtensionError> {
-        let candidates = map_local_to_remote_candidates(local_path, &self.sync_root)?;
-        self.client
-            .perform_action_with_fallback(&candidates, action)
-    }
-}
-
-pub struct SignalListener {
-    iter: SignalIterator<'static>,
-}
-
-impl SignalListener {
-    pub fn next_event(&mut self) -> Result<Option<SyncSignalEvent>, ExtensionError> {
-        loop {
-            let Some(message) = self.iter.next() else {
-                return Ok(None);
-            };
-            if let Some(event) = parse_signal_event(&message)? {
-                return Ok(Some(event));
-            }
-        }
-    }
-}
-
-fn parse_signal_event(message: &Message) -> Result<Option<SyncSignalEvent>, ExtensionError> {
-    let member = message
-        .header()
-        .member()
-        .map(|member| member.as_str().to_string())
-        .unwrap_or_default();
-
-    match member.as_str() {
+fn parse_daemon_event(message: &Message) -> Option<DaemonEvent> {
+    let header = message.header();
+    match header.member()?.as_str() {
         "StateChanged" => {
-            let (path, state): (String, String) = message.body().deserialize()?;
-            Ok(Some(SyncSignalEvent::StateChanged {
-                path,
+            let (path, state): (String, String) = message.body().deserialize().ok()?;
+            Some(DaemonEvent::StateChanged {
+                path: slash_path(&path),
                 state: SyncUiState::from_dbus(&state),
-            }))
+            })
         }
-        "ConflictAdded" => {
-            let (id, path, renamed_local): (u64, String, String) = message.body().deserialize()?;
-            Ok(Some(SyncSignalEvent::ConflictAdded {
-                id,
-                path,
-                renamed_local,
-            }))
+        "NameOwnerChanged" => {
+            let (name, _, owner): (String, String, String) = message.body().deserialize().ok()?;
+            (name == DBUS_NAME_SYNC).then_some(if owner.is_empty() {
+                DaemonEvent::Stopped
+            } else {
+                DaemonEvent::Started
+            })
         }
-        _ => Ok(None),
+        _ => None,
     }
 }
 

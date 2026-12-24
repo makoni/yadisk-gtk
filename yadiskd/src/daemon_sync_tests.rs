@@ -1046,3 +1046,30 @@ async fn file_lost_together_with_its_cache_is_downloaded_again() {
     assert_eq!(h.remote().len(), 2);
     assert!(h.remote_trash().is_empty());
 }
+
+#[tokio::test]
+async fn display_states_agree_with_the_state_of_each_path() {
+    let mut h = Harness::start(&[
+        ("disk:/Empty", None),
+        ("disk:/Mixed", None),
+        ("disk:/Mixed/Full", None),
+        ("disk:/Mixed/Full/a.txt", Some(b"A")),
+        ("disk:/Mixed/b.txt", Some(b"B")),
+        ("disk:/c.txt", Some(b"C")),
+    ])
+    .await;
+    h.download("disk:/Mixed/Full/a.txt").await;
+    let states = h.engine.display_states("disk:/").await.unwrap();
+    assert_eq!(states.len(), 6);
+    for (path, state) in &states {
+        assert_eq!(
+            h.engine.state_for_path(path).await.unwrap(),
+            Some(*state),
+            "{path}"
+        );
+    }
+    let state = |path: &str| states.iter().find(|(p, _)| p == path).unwrap().1;
+    use crate::sync::engine::PathDisplayState;
+    assert_eq!(state("disk:/Mixed"), PathDisplayState::Partial);
+    assert_eq!(state("disk:/Mixed/Full"), PathDisplayState::Cached);
+}

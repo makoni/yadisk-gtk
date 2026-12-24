@@ -32,7 +32,7 @@ pub enum PathState {
 }
 
 impl PathState {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             PathState::CloudOnly => "cloud_only",
             PathState::Cached => "cached",
@@ -83,11 +83,13 @@ pub struct SyncDbusService {
     states: RwLock<HashMap<String, PathState>>,
     pinned: RwLock<HashMap<String, bool>>,
     conflicts: RwLock<Vec<ConflictInfo>>,
+    sync_root: PathBuf,
 }
 
 impl SyncDbusService {
-    pub fn with_engine(engine: Arc<SyncEngine>) -> Self {
+    pub fn with_engine(engine: Arc<SyncEngine>, sync_root: PathBuf) -> Self {
         Self {
+            sync_root,
             backend: Some(engine),
             states: RwLock::new(HashMap::new()),
             pinned: RwLock::new(HashMap::new()),
@@ -129,7 +131,7 @@ impl SyncDbusService {
         Ok([slash, disk])
     }
 
-    fn from_path_display_state(state: PathDisplayState) -> PathState {
+    pub(crate) fn from_path_display_state(state: PathDisplayState) -> PathState {
         match state {
             PathDisplayState::CloudOnly => PathState::CloudOnly,
             PathDisplayState::Cached => PathState::Cached,
@@ -141,20 +143,9 @@ impl SyncDbusService {
 
     async fn full_state_snapshot(&self) -> zbus::fdo::Result<FullStateSnapshot> {
         if let Some(engine) = &self.backend {
-            let items = engine
-                .list_items_by_prefix("/")
-                .await
-                .map_err(map_engine_error)?;
-            let mut states = HashMap::with_capacity(items.len());
-            for item in items {
-                let Some(state) = engine
-                    .state_for_path(&item.path)
-                    .await
-                    .map_err(map_engine_error)?
-                else {
-                    continue;
-                };
-                let slash = Self::canonical_slash_path(&item.path).map_err(map_to_fdo)?;
+            let mut states = HashMap::new();
+            for (path, state) in engine.display_states("/").await.map_err(map_engine_error)? {
+                let slash = Self::canonical_slash_path(&path).map_err(map_to_fdo)?;
                 states.insert(
                     slash,
                     Self::from_path_display_state(state).as_str().to_string(),
@@ -558,6 +549,10 @@ impl SyncDbusService {
             .iter()
             .map(|c| (c.id, c.path.clone(), c.renamed_local.clone()))
             .collect())
+    }
+
+    async fn get_sync_root(&self) -> String {
+        self.sync_root.to_string_lossy().into_owned()
     }
 
     async fn get_full_state(&self) -> zbus::fdo::Result<FullStateSnapshot> {

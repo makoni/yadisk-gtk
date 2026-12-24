@@ -4,7 +4,10 @@ set -euo pipefail
 SERVICE="me.spaceinbox.yadisk.Sync1"
 OBJECT="/me/spaceinbox/yadisk/Sync1"
 IFACE="me.spaceinbox.yadisk.Sync1"
-SYNC_ROOT="${YADISK_SYNC_DIR:-$HOME/Yandex Disk}"
+# The daemon knows the folder it uses; its environment is not visible here.
+SYNC_ROOT="$(gdbus call --session --dest "${SERVICE}" --object-path "${OBJECT}" \
+  --method "${IFACE}.GetSyncRoot" 2>/dev/null | sed -E "s/^\\(['\"](.*)['\"],\\)$/\\1/" || true)"
+SYNC_ROOT="${SYNC_ROOT:-${YADISK_SYNC_DIR:-$HOME/Yandex Disk}}"
 
 map_remote_path() {
   local local_path="$1"

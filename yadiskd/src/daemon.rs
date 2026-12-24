@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use yadisk_core::YadiskClient;
 #[cfg(test)]
 use yadisk_core::{ApiErrorClass, DiskInfo, OAuthClient};
+use yadisk_integrations::i18n::tr;
 use yadisk_integrations::ids::{DBUS_NAME_SYNC, DBUS_OBJECT_PATH_CONTROL, DBUS_OBJECT_PATH_SYNC};
 use zbus::connection::Builder as ConnectionBuilder;
 use zbus::object_server::SignalEmitter;
@@ -167,7 +168,10 @@ impl DaemonRuntime {
             .name(DBUS_NAME_SYNC)?
             .serve_at(
                 DBUS_OBJECT_PATH_SYNC,
-                SyncDbusService::with_engine(Arc::clone(&self.engine)),
+                SyncDbusService::with_engine(
+                    Arc::clone(&self.engine),
+                    self.config.sync_root.clone(),
+                ),
             )?
             .serve_at(
                 DBUS_OBJECT_PATH_CONTROL,
@@ -608,11 +612,14 @@ impl DaemonRuntime {
         let shutdown_signal = shutdown.child_token();
         let signal_handle = tokio::spawn(async move {
             let mut known_states: HashMap<String, &'static str> = HashMap::new();
-            let mut last_signal_snapshot_complete = true;
             let mut known_tray_state: Option<TraySyncState> = None;
             let mut known_tray_language: Option<String> = None;
             let mut known_daemon_state: Option<(&'static str, &'static str)> = None;
-            let mut last_conflict_id = 0i64;
+            // Older conflicts were reported before.
+            let mut last_conflict_id = match engine_for_signals.list_conflicts().await {
+                Ok(conflicts) => conflicts.iter().map(|c| c.id).max().unwrap_or(0),
+                Err(_) => 0,
+            };
 
             loop {
                 if shutdown_signal.is_cancelled() {
@@ -622,42 +629,27 @@ impl DaemonRuntime {
                     resolve_effective_language(load_ui_preferences().language_preference);
                 let language_changed =
                     known_tray_language.as_deref() != Some(tray_language.as_str());
-                if let Ok(states) = engine_for_signals.list_states_by_prefix(&signal_root).await {
-                    let mut current_states = HashMap::with_capacity(states.len());
-                    for (path, state) in states {
-                        let state_str = match state {
-                            crate::sync::index::FileState::CloudOnly => "cloud_only",
-                            crate::sync::index::FileState::Cached => "cached",
-                            crate::sync::index::FileState::Syncing => "syncing",
-                            crate::sync::index::FileState::Error => "error",
-                        };
-                        current_states.insert(path, state_str);
-                    }
-                    let force_snapshot = should_force_signal_snapshot(
-                        last_signal_snapshot_complete,
-                        &known_states,
-                        &current_states,
-                    );
-                    let mut signal_errors = 0usize;
-                    for (path, state_str) in &current_states {
-                        let changed = known_states
-                            .get(path.as_str())
-                            .map(|existing| *existing != *state_str)
-                            .unwrap_or(true);
-                        if (force_snapshot || changed)
-                            && let Err(err) =
-                                SyncDbusService::state_changed(&signal_emitter, path, state_str)
-                                    .await
+                if let Ok(states) = engine_for_signals.display_states(&signal_root).await {
+                    let current_states: HashMap<_, _> = states
+                        .into_iter()
+                        .map(|(path, state)| {
+                            (
+                                path,
+                                SyncDbusService::from_path_display_state(state).as_str(),
+                            )
+                        })
+                        .collect();
+                    // Late listeners ask for the full state.
+                    for (path, state) in changed_states(&known_states, &current_states) {
+                        if let Err(err) =
+                            SyncDbusService::state_changed(&signal_emitter, &path, state).await
                         {
-                            signal_errors += 1;
                             eprintln!("[yadiskd] failed to emit state_changed for {path}: {err}");
+                        } else if current_states.contains_key(&path) {
+                            known_states.insert(path, state);
+                        } else {
+                            known_states.remove(&path);
                         }
-                    }
-                    last_signal_snapshot_complete = signal_errors == 0;
-                    if signal_errors != 0 {
-                        eprintln!(
-                            "[yadiskd] D-Bus state snapshot incomplete, will replay on next tick"
-                        );
                     }
                     let has_active_work = engine_for_signals
                         .has_active_or_queued_work()
@@ -708,11 +700,9 @@ impl DaemonRuntime {
                             known_daemon_state = Some(daemon_state);
                         }
                     }
-                    known_states = current_states;
                 } else if known_tray_state != Some(TraySyncState::Error) || language_changed {
                     let _ = tray_state_tx_signal.send(TraySyncState::Error);
                     known_tray_state = Some(TraySyncState::Error);
-                    last_signal_snapshot_complete = false;
                 }
                 known_tray_language = Some(tray_language);
 
@@ -736,6 +726,12 @@ impl DaemonRuntime {
                             );
                         } else {
                             last_conflict_id = conflict.id;
+                            notify_about_conflict(
+                                signal_emitter.connection(),
+                                &conflict.path,
+                                &conflict.renamed_local,
+                            )
+                            .await;
                         }
                     }
                 }

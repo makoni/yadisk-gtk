@@ -728,6 +728,61 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// States as shown to the user. The state of a folder follows from the files
+    /// below it, as in `state_for_path`.
+    pub async fn display_states(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, PathDisplayState)>, EngineError> {
+        const CLOUD: u8 = 1;
+        const CACHED: u8 = 2;
+        const SYNCING: u8 = 4;
+        const ERROR: u8 = 8;
+        let tree = self.index.list_tree(prefix).await?;
+        let mut below: HashMap<&str, u8> = HashMap::new();
+        for entry in &tree {
+            if entry.item.item_type != ItemType::File {
+                continue;
+            }
+            let flag = match entry.state.as_ref().unwrap_or(&FileState::CloudOnly) {
+                FileState::CloudOnly => CLOUD,
+                FileState::Cached => CACHED,
+                FileState::Syncing => SYNCING,
+                FileState::Error => ERROR,
+            };
+            let mut path = entry.item.path.as_str();
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                let flags = below.entry(parent).or_default();
+                if *flags & flag != 0 {
+                    // The folders above have it as well.
+                    break;
+                }
+                *flags |= flag;
+                path = parent;
+            }
+        }
+        let states = tree.iter().map(|entry| {
+            let path = entry.item.path.trim_end_matches('/');
+            let flags = below.get(path).copied().unwrap_or(0);
+            let state = if flags & ERROR != 0 {
+                PathDisplayState::Error
+            } else if flags & SYNCING != 0 {
+                PathDisplayState::Syncing
+            } else if flags == CLOUD | CACHED {
+                PathDisplayState::Partial
+            } else if flags == CACHED {
+                PathDisplayState::Cached
+            } else if flags == CLOUD {
+                PathDisplayState::CloudOnly
+            } else {
+                let own = entry.state.clone().unwrap_or(FileState::CloudOnly);
+                PathDisplayState::from_file_state(own)
+            };
+            (entry.item.path.clone(), state)
+        });
+        Ok(states.collect())
+    }
+
     pub async fn state_for_path(
         &self,
         path: &str,

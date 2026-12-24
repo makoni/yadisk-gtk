@@ -153,10 +153,10 @@ nautilus -q
 What it provides in Files (Nautilus):
 - state emblems (`cloud_only` / `cached` / `syncing` / `error`)
 - state-aware context menu:
-  - `Save Offline`
-  - `Download Now`
+  - `Download`
   - `Remove Offline Copy`
-- D-Bus actions via `me.spaceinbox.yadisk.Sync1` (`Pin`, `Download`, `Evict`)
+  - `Retry Sync`
+- D-Bus actions via `me.spaceinbox.yadisk.Sync1` (`Download`, `Evict`, `Retry`)
 - live status refresh from daemon signals
 
 Optional smoke check:
@@ -238,9 +238,9 @@ bash packaging/host/install-yadisk-fuse.sh
 ```
 
 Проверки в Nautilus:
-- контекстное меню: `Save Offline`, `Download Now`, `Remove Offline Copy`
+- контекстное меню: `Download`, `Remove Offline Copy`, `Retry Sync`
 - эмблемы состояния (монохромные symbolic)
-- после `Save Offline` размер файла становится реальным
+- после `Download` размер файла становится реальным
 - в FUSE-режиме double click открывает реальный контент (а не 0-byte placeholder)
 
 Быстрый dev-цикл после изменений extension:

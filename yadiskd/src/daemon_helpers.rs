@@ -57,16 +57,53 @@ fn is_network_unavailable_error(err: &EngineError) -> bool {
     }
 }
 
-fn should_force_signal_snapshot(
-    previous_snapshot_complete: bool,
-    known_states: &HashMap<String, &'static str>,
-    current_states: &HashMap<String, &'static str>,
-) -> bool {
-    !previous_snapshot_complete
-        || known_states.len() != current_states.len()
-        || known_states
-            .iter()
-            .any(|(path, state)| current_states.get(path) != Some(state))
+/// State changes since the last report. Paths that are gone become "unknown".
+fn changed_states(
+    reported: &HashMap<String, &'static str>,
+    current: &HashMap<String, &'static str>,
+) -> Vec<(String, &'static str)> {
+    let removed = reported
+        .keys()
+        .filter(|path| !current.contains_key(*path))
+        .map(|path| (path.clone(), "unknown"));
+    let changed = current
+        .iter()
+        .filter(|(path, state)| reported.get(*path) != Some(state))
+        .map(|(path, state)| (path.clone(), *state));
+    removed.chain(changed).collect()
+}
+
+async fn notify_about_conflict(connection: &zbus::Connection, path: &str, renamed_local: &str) {
+    yadisk_integrations::i18n::sync_with_saved_language();
+    let body = format!(
+        "{}\n{}",
+        path.trim_start_matches("disk:/"),
+        tr("Your version was saved as {name}").replace(
+            "{name}",
+            renamed_local.rsplit('/').next().unwrap_or(renamed_local)
+        ),
+    );
+    let sent = connection
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                yadisk_integrations::i18n::product_name(),
+                0u32,
+                yadisk_integrations::ids::APP_ID_GTK,
+                tr("The file was changed both here and in the cloud"),
+                body,
+                Vec::<&str>::new(),
+                HashMap::<&str, zbus::zvariant::Value>::new(),
+                -1i32,
+            ),
+        )
+        .await;
+    if let Err(err) = sent {
+        eprintln!("[yadiskd] failed to show a notification: {err}");
+    }
 }
 
 enum SavedToken {
