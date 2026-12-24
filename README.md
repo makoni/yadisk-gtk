@@ -6,29 +6,35 @@ Native GNOME client for Yandex Disk (Rust, REST API, Flatpak)
 
 This project is open source under the `MIT` license. See [`LICENSE`](LICENSE).
 
+> [!WARNING]
+> This is an unofficial client at an early stage. It has automated tests with a fake cloud disk, but
+> little use with real accounts. Try it with a separate Yandex account or keep a copy of your files.
+
+![Main window](docs/screenshots/sync.png)
+
 ## Overview
 
-This project implements a two-way sync client for Yandex Disk with deep GNOME integration:
-
-- **FUSE filesystem** (`~/YandexDisk`) — browse cloud files in Files (Nautilus)
-- **On-demand download** — files downloaded on access
-- **D-Bus daemon** — background sync, queue management, retry logic
-- **Nautilus extension** — file state emblems and context menu actions
+- **Sync folder** (`~/Yandex Disk`): two-way synchronization in the background. Files that were not
+  downloaded are empty placeholders until you choose *Download* in Files.
+- **FUSE mount** (optional, same folder): files are downloaded when they are opened.
+- **Files (Nautilus) extension**: state emblems and context menu actions.
+- **Sidebar entry in Files** through libcloudproviders, if the distribution builds Files with it
+  (Ubuntu does not).
+- **Settings application** and a tray icon.
 
 ## Architecture
 
 ```
-┌─────────────────┐     D-Bus      ┌──────────────────┐
-│   yadiskd       │◀──────────────▶│  Nautilus        │
-│ (sync daemon)   │                │  (extension)     │
-└────────┬────────┘                └──────────────────┘
-         │
-         ▼
-┌─────────────────┐
-│  FUSE FS        │
-│ (yadisk-fuse)   │
-└─────────────────┘
+ yadisk-ui        Nautilus extension        yadisk-fuse
+     │                    │                      │
+     └────────── D-Bus ───┴──────────────────────┤ reads the index
+                          │                      │
+                      yadiskd ── SQLite index, queue, cache
+                          │
+                   Yandex Disk REST API
 ```
+
+Only the daemon changes the index and talks to Yandex Disk.
 
 ### Crates
 
@@ -36,16 +42,17 @@ This project implements a two-way sync client for Yandex Disk with deep GNOME in
 |-------|-------------|
 | `yadisk-core` | REST API client + OAuth flow (no GNOME specifics) |
 | `yadiskd` | Daemon: D-Bus API, SQLite index, sync engine |
-| `yadisk-fuse` | FUSE bridge for Files integration |
-| `yadisk-integrations` | Nautilus extension + libcloudproviders scaffolds |
-| `yadisk-nautilus` | Native Nautilus extension (cdylib) + D-Bus action client |
+| `yadisk-fuse` | FUSE mount |
+| `yadisk-integrations` | Shared names, translations and preferences |
+| `yadisk-nautilus` | Nautilus extension (cdylib) |
+| `yadisk-ui` | Settings application and command line |
 
 ## Requirements
 
-- Rust 1.80+ (edition 2024)
-- SQLite
-- D-Bus (zbus)
-- GTK 4 (for UI)
+- Rust 1.92+
+- GTK 4 and libadwaita development files (for `yadisk-ui`)
+- D-Bus development files, a running session bus and systemd
+- `fuse3` for the mount
 
 ## Build & Run
 
@@ -62,7 +69,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Format
 cargo fmt --all
 
-# Install the daemon and the app for the current user, or update them
+# Build deb, rpm and Arch Linux packages into target/packages (needs nfpm or Docker)
+packaging/build-packages.sh
+
+# Or install the daemon and the app for the current user, or update them
 bash packaging/host/install-app.sh
 
 # Run daemon with token
@@ -253,17 +263,16 @@ systemctl --user start yadisk-fuse.service
 bash packaging/host/install-nautilus-extension.sh && nautilus -q
 ```
 
-## Flatpak Integration
+## Packages
 
-The project follows Flatpak-first approach:
+Every CI run builds packages, see the `packages` artifact of the
+[CI workflow](https://github.com/makoni/yadisk-gtk/actions/workflows/ci.yml). They contain
+everything: daemon, application, mount and the Files extension.
 
-- **Portal storage**: Uses `org.freedesktop.portal.Secret` for token encryption
-- **Host-helper model**: UI in sandbox, daemon/FUSE on host (for Flathub compatibility)
-
-Flatpak manifest: `packaging/flatpak/me.spaceinbox.yadisk.Gtk.json`
+If you used `install-app.sh` before, remove `~/.config/systemd/user/yadiskd.service` and
+`~/.local/bin/yadisk*`. Otherwise these older files are used instead of the package.
 
 ## Status
 
-All TODO items completed — project is in MVP state.
-
-See `TODO.md` for detailed implementation status.
+Open problems are tracked in [issues](https://github.com/makoni/yadisk-gtk/issues).
+`TODO.md` is the original plan.

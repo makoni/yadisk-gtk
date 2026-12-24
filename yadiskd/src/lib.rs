@@ -1,3 +1,4 @@
+pub mod cloud_provider;
 pub mod daemon;
 pub mod dbus_api;
 pub mod storage;

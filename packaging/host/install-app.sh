@@ -21,6 +21,9 @@ install -D -m 0644 packaging/dbus/me.spaceinbox.yadisk.Sync1.service \
   "${data_dir}/dbus-1/services/me.spaceinbox.yadisk.Sync1.service"
 install -D -m 0644 packaging/share/applications/me.spaceinbox.yadisk.Gtk.desktop \
   "${data_dir}/applications/me.spaceinbox.yadisk.Gtk.desktop"
+for icon in scalable/apps/me.spaceinbox.yadisk.Gtk.svg symbolic/apps/me.spaceinbox.yadisk.Gtk-symbolic.svg; do
+  install -D -m 0644 "packaging/icons/hicolor/${icon}" "${data_dir}/icons/hicolor/${icon}"
+done
 
 unit="${unit_dir}/yadiskd.service"
 if [[ ! -e "${unit}" ]]; then

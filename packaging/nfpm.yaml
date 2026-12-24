@@ -1,0 +1,68 @@
+# Used by packaging/build-packages.sh, which prepares target/packaging.
+name: yadisk-gtk
+arch: ${PACKAGE_ARCH}
+platform: linux
+version: ${PACKAGE_VERSION}
+section: net
+priority: optional
+maintainer: yadisk-gtk contributors <yadisk-gtk@users.noreply.github.com>
+description: |
+  GNOME client for Yandex Disk
+  Background sync service, settings application, extension for GNOME Files and
+  a FUSE mount that downloads files when they are opened.
+homepage: https://github.com/makoni/yadisk-gtk
+license: MIT
+
+contents:
+  - src: target/packaging/root
+    dst: /
+    type: tree
+  - src: LICENSE
+    dst: /usr/share/doc/yadisk-gtk/copyright
+    packager: deb
+  - src: LICENSE
+    dst: /usr/share/licenses/yadisk-gtk/LICENSE
+    packager: rpm
+  - src: LICENSE
+    dst: /usr/share/licenses/yadisk-gtk/LICENSE
+    packager: archlinux
+  # Every distribution loads extensions of Files from its own folder.
+  - src: target/packaging/libyadisk_nautilus.so
+    dst: /usr/lib/${DEB_MULTIARCH}/nautilus/extensions-4/libyadisk_nautilus.so
+    expand: true
+    packager: deb
+  - src: target/packaging/libyadisk_nautilus.so
+    dst: /usr/lib64/nautilus/extensions-4/libyadisk_nautilus.so
+    packager: rpm
+  - src: target/packaging/libyadisk_nautilus.so
+    dst: /usr/lib/nautilus/extensions-4/libyadisk_nautilus.so
+    packager: archlinux
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= ${GLIBC_VERSION})
+      - libgtk-4-1
+      - libadwaita-1-0
+      - libdbus-1-3
+      - fuse3
+    recommends:
+      - nautilus
+      - gnome-keyring
+  rpm:
+    depends:
+      - glibc >= ${GLIBC_VERSION}
+      - gtk4
+      - libadwaita
+      - dbus-libs
+      - fuse3
+    recommends:
+      - nautilus
+      - gnome-keyring
+  archlinux:
+    depends:
+      - glibc>=${GLIBC_VERSION}
+      - gtk4
+      - libadwaita
+      - dbus
+      - fuse3

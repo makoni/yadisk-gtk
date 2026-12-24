@@ -584,3 +584,18 @@ msgstr "Аккаунт изменён"
 
 msgid "Files of the previous account were moved to:"
 msgstr "Файлы прежнего аккаунта перемещены в папку:"
+
+msgid "Waiting for the verification code"
+msgstr "Ожидание кода подтверждения"
+
+msgid "Not signed in"
+msgstr "Вход не выполнен"
+
+msgid "Synchronizing"
+msgstr "Синхронизация"
+
+msgid "Up to date"
+msgstr "Всё синхронизировано"
+
+msgid "Synchronization needs attention"
+msgstr "Синхронизация требует внимания"

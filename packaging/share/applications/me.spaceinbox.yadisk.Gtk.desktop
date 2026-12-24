@@ -2,7 +2,9 @@
 Type=Application
 Version=1.0
 Name=Yandex Disk
+Name[ru]=Яндекс Диск
 Comment=Native GNOME client for Yandex Disk
+Comment[ru]=Клиент Яндекс Диска для GNOME
 Exec=yadisk-ui
 TryExec=yadisk-ui
 Icon=me.spaceinbox.yadisk.Gtk
@@ -11,3 +13,4 @@ StartupNotify=true
 StartupWMClass=me.spaceinbox.yadisk.Gtk
 Categories=Network;GTK;GNOME;
 Keywords=Yandex;Disk;Cloud;Storage;Sync;Files;GNOME;
+Keywords[ru]=Яндекс;Диск;Облако;Хранилище;Синхронизация;Файлы;

@@ -16,9 +16,9 @@ if [[ ! -f "${so_path}" ]]; then
 fi
 
 echo "[smoke] checking exported Nautilus entry points"
-nm -D "${so_path}" | grep -q "nautilus_module_initialize"
-nm -D "${so_path}" | grep -q "nautilus_module_shutdown"
-nm -D "${so_path}" | grep -q "nautilus_module_list_types"
+grep -q "nautilus_module_initialize" <<<"$(nm -D "${so_path}")"
+grep -q "nautilus_module_shutdown" <<<"$(nm -D "${so_path}")"
+grep -q "nautilus_module_list_types" <<<"$(nm -D "${so_path}")"
 
 echo "[smoke] checking daemon D-Bus is reachable"
 gdbus introspect --session --dest me.spaceinbox.yadisk.Sync1 --object-path /me/spaceinbox/yadisk/Sync1 >/dev/null
