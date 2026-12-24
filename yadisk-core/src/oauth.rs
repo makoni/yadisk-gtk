@@ -82,6 +82,7 @@ impl OAuthClient {
         &self,
         code: &str,
         redirect_uri: Option<&str>,
+        code_verifier: Option<&str>,
     ) -> Result<OAuthToken, OAuthError> {
         let url = self.endpoint("token")?;
         let mut form = vec![
@@ -92,6 +93,9 @@ impl OAuthClient {
         ];
         if let Some(redirect_uri) = redirect_uri {
             form.push(("redirect_uri", redirect_uri));
+        }
+        if let Some(code_verifier) = code_verifier {
+            form.push(("code_verifier", code_verifier));
         }
 
         let response = self.http.post(url).form(&form).send().await?;

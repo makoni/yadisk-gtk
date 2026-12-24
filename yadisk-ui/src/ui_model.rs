@@ -230,6 +230,8 @@ fn localize_auth_message(message: &str) -> String {
         "saved token found" => tr("Saved token found"),
         "token is missing" => tr("Token is missing"),
         "token saved" => tr("Token saved"),
+        "token rejected" => tr("Yandex rejected the saved token. Sign in again."),
+        "token storage unavailable" => tr("Could not read the saved token. Unlock the keyring."),
         "token removed" => tr("Token removed"),
         "auth request cancelled" => tr("Authorization request cancelled"),
         other => other.to_string(),

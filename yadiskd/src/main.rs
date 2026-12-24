@@ -1,4 +1,7 @@
 use yadisk_integrations::i18n;
+use yadisk_integrations::ids::{
+    DBUS_INTERFACE_CONTROL, DBUS_NAME_CONTROL, DBUS_OBJECT_PATH_CONTROL,
+};
 use yadiskd::daemon::{DaemonConfig, DaemonRuntime};
 use yadiskd::storage::TokenStorage;
 
@@ -24,13 +27,35 @@ where
     Ok(mode)
 }
 
+async fn logout_running_daemon() -> anyhow::Result<bool> {
+    let Ok(connection) = zbus::Connection::session().await else {
+        return Ok(false);
+    };
+    let bus = zbus::fdo::DBusProxy::new(&connection).await?;
+    if !bus.name_has_owner(DBUS_NAME_CONTROL.try_into()?).await? {
+        return Ok(false);
+    }
+    connection
+        .call_method(
+            Some(DBUS_NAME_CONTROL),
+            DBUS_OBJECT_PATH_CONTROL,
+            Some(DBUS_INTERFACE_CONTROL),
+            "Logout",
+            &(),
+        )
+        .await?;
+    Ok(true)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     match parse_cli_mode(std::env::args())? {
         CliMode::Logout => {
-            let storage = TokenStorage::new().await?;
-            storage.delete_token()?;
+            // A running daemon must stop using the token as well.
+            if !logout_running_daemon().await? {
+                TokenStorage::new().await?.delete_token()?;
+            }
             eprintln!("[yadiskd] saved token removed");
             return Ok(());
         }

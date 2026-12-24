@@ -43,9 +43,8 @@ This repo is a Rust workspace with two main crates:
   - HTTP tests use `wiremock` (see `yadisk-core/tests/*.rs`).
 
 - `yadiskd/`: daemon/sync prototype + portal-friendly auth/token handling
-  - OAuth UX (`yadiskd/src/oauth_flow.rs`):
-    - Starts a loopback listener on `127.0.0.1:0`, opens the browser via the **OpenURI portal** (`ashpd::desktop::open_uri::OpenFileRequest`),
-      then extracts `?code=` from the redirect request and exchanges it via `yadisk-core::OAuthClient`.
+  - OAuth UX: `yadisk-ui` opens the authorization page and passes the code to `Control1.SubmitAuthCode`
+    (`yadiskd/src/dbus_api.rs`), which exchanges it with PKCE.
   - Token storage (`yadiskd/src/storage/`):
     - **Portal-first**: uses `org.freedesktop.portal.Secret` via `ashpd` to derive a per-app secret and encrypt the token to disk
       (`PortalTokenStore`, file under `${XDG_CONFIG_HOME}/yadisk-gtk/secret-portal/yadisk_token.portal`).

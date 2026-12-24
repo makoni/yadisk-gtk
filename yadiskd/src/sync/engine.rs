@@ -15,8 +15,9 @@ use time::format_description::well_known::Rfc3339;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use tokio_util::sync::CancellationToken;
-use yadisk_core::{ApiErrorClass, DiskInfo, OperationStatus, ResourceType, YadiskClient};
+use yadisk_core::{DiskInfo, OperationStatus, ResourceType, YadiskClient};
 
+use crate::storage::{OAuthState, TokenStore};
 use crate::token_provider::{TokenProvider, TokenProviderError};
 
 use super::backoff::Backoff;
@@ -60,9 +61,20 @@ pub enum EngineError {
     TokenProvider(#[from] TokenProviderError),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthStatus {
+    SignedIn,
+    SignedOut,
+    /// The server refused the saved token and it could not be refreshed.
+    Rejected,
+    /// There may be a saved token, but it cannot be read.
+    StorageUnavailable,
+}
+
 pub struct SyncEngine {
     client: YadiskClient,
     token_provider: Option<Arc<AsyncMutex<TokenProvider>>>,
+    auth_status: Mutex<AuthStatus>,
     index: IndexStore,
     transfer: TransferClient,
     cache_root: PathBuf,
@@ -204,6 +216,7 @@ impl SyncEngine {
         Self {
             client,
             token_provider: None,
+            auth_status: Mutex::new(AuthStatus::SignedIn),
             index,
             transfer: TransferClient::new(),
             cache_root,
@@ -230,6 +243,100 @@ impl SyncEngine {
     pub fn with_token_provider(mut self, token_provider: Arc<AsyncMutex<TokenProvider>>) -> Self {
         self.token_provider = Some(token_provider);
         self
+    }
+
+    pub fn with_auth_status(self, status: AuthStatus) -> Self {
+        self.set_auth_status(status);
+        self
+    }
+
+    pub fn auth_status(&self) -> AuthStatus {
+        *self.auth_status.lock().expect("auth status mutex poisoned")
+    }
+
+    fn set_auth_status(&self, status: AuthStatus) {
+        *self.auth_status.lock().expect("auth status mutex poisoned") = status;
+    }
+
+    /// Whether there is a token to work with. A refused one is still tried, in
+    /// case the server was wrong.
+    pub fn has_token(&self) -> bool {
+        matches!(
+            self.auth_status(),
+            AuthStatus::SignedIn | AuthStatus::Rejected
+        )
+    }
+
+    fn note_token_result(&self, accepted: bool) {
+        let mut status = self.auth_status.lock().expect("auth status mutex poisoned");
+        match (*status, accepted) {
+            (AuthStatus::SignedIn, false) => {
+                eprintln!("[yadiskd] the server rejected the token, sign in again");
+                *status = AuthStatus::Rejected;
+            }
+            (AuthStatus::Rejected, true) => *status = AuthStatus::SignedIn,
+            _ => {}
+        }
+    }
+
+    /// Saves a new token and continues the work with it.
+    pub async fn sign_in(
+        &self,
+        state: OAuthState,
+        store: Arc<dyn TokenStore>,
+    ) -> Result<(), EngineError> {
+        if let Some(provider) = &self.token_provider {
+            let mut provider = provider.lock().await;
+            provider.sign_in(state, store).await?;
+            self.set_auth_status(AuthStatus::SignedIn);
+        }
+        self.resume_after_sign_in().await;
+        Ok(())
+    }
+
+    /// Uses a saved token that could not be read before, or notes that there is
+    /// none. Does nothing if the user signed in or out in the meantime.
+    pub async fn restore_sign_in(&self, saved: Option<(OAuthState, Arc<dyn TokenStore>)>) {
+        let Some(provider) = &self.token_provider else {
+            return;
+        };
+        {
+            let mut provider = provider.lock().await;
+            if self.auth_status() != AuthStatus::StorageUnavailable {
+                return;
+            }
+            let Some((state, store)) = saved else {
+                self.set_auth_status(AuthStatus::SignedOut);
+                return;
+            };
+            provider.restore(state, Some(store));
+            self.set_auth_status(AuthStatus::SignedIn);
+        }
+        self.resume_after_sign_in().await;
+    }
+
+    async fn resume_after_sign_in(&self) {
+        self.refresh_disk_info_cache();
+        for result in [
+            self.requeue_orphaned_work().await,
+            self.retry_delayed_now().await,
+        ] {
+            if let Err(err) = result {
+                eprintln!("[yadiskd] failed to resume work after sign-in: {err}");
+            }
+        }
+    }
+
+    /// Stops the work and forgets the token. The saved copy is not touched.
+    pub async fn sign_out(&self) {
+        self.set_auth_status(AuthStatus::SignedOut);
+        self.cancel_all_transfers();
+        if let Some(provider) = &self.token_provider {
+            let mut provider = provider.lock().await;
+            provider.sign_out();
+            self.set_auth_status(AuthStatus::SignedOut);
+        }
+        self.refresh_disk_info_cache();
     }
 
     pub fn cancel_transfer(&self, path: &str) {
@@ -351,35 +458,54 @@ impl SyncEngine {
         F: FnMut(YadiskClient) -> Fut,
         Fut: Future<Output = Result<T, yadisk_core::YadiskError>>,
     {
-        let client = self.client_for_api(false).await?;
+        let (client, token) = self.client_for_api(None).await?;
         // Boxed: requests are large futures, and this one is nested everywhere.
-        match Box::pin(call(client)).await {
-            Ok(value) => Ok(value),
-            Err(err)
-                if matches!(err.classification(), Some(ApiErrorClass::Auth))
-                    && self.token_provider.is_some() =>
-            {
-                let retry_client = self.client_for_api(true).await?;
-                Ok(Box::pin(call(retry_client)).await?)
-            }
-            Err(err) => Err(err.into()),
+        let mut result = Box::pin(call(client)).await;
+        if self.token_provider.is_none() {
+            return Ok(result?);
         }
+        if is_token_rejected(&result) {
+            let (retry_client, _) = self.client_for_api(Some(&token)).await?;
+            result = Box::pin(call(retry_client)).await;
+            if is_token_rejected(&result) {
+                self.note_token_result(false);
+            }
+        }
+        if result.is_ok() {
+            self.note_token_result(true);
+        }
+        Ok(result?)
     }
 
-    async fn client_for_api(&self, force_refresh: bool) -> Result<YadiskClient, EngineError> {
+    /// Returns a client and its token, which differs from `rejected` if possible.
+    async fn client_for_api(
+        &self,
+        rejected: Option<&str>,
+    ) -> Result<(YadiskClient, String), EngineError> {
         let Some(provider) = &self.token_provider else {
-            return Ok(self.client.clone());
+            return Ok((self.client.clone(), String::new()));
         };
         let token = {
             let mut provider = provider.lock().await;
-            if force_refresh {
-                provider.refresh_now().await?
-            } else {
-                provider.valid_access_token().await?
+            match rejected {
+                Some(used) => provider.replace_rejected(used).await,
+                None => provider.valid_access_token().await,
             }
         };
-        Ok(self.client.with_token(token))
+        if token.as_ref().is_err_and(TokenProviderError::needs_sign_in) {
+            self.note_token_result(false);
+        }
+        let token = token?;
+        Ok((self.client.with_token(token.clone()), token))
     }
+}
+
+fn is_token_rejected<T>(result: &Result<T, yadisk_core::YadiskError>) -> bool {
+    matches!(
+        result,
+        Err(yadisk_core::YadiskError::Api { status, .. })
+            if *status == reqwest::StatusCode::UNAUTHORIZED
+    )
 }
 
 fn is_cloud_space_low(total_space: u64, available_space: u64) -> bool {

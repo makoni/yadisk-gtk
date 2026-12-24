@@ -43,6 +43,85 @@
         SyncEngine::new(client, store, cache_root.to_path_buf()).with_token_provider(token_provider)
     }
 
+    struct AcceptingStore;
+
+    impl crate::storage::TokenStore for AcceptingStore {
+        fn save(&self, _: &OAuthState) -> Result<(), crate::storage::StorageError> {
+            Ok(())
+        }
+    }
+
+    /// Accepts only "good-token" and refuses to refresh.
+    async fn mount_strict_server(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/v1/disk"))
+            .and(header("authorization", "OAuth good-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_space": 1000, "used_space": 100, "trash_size": 0, "is_paid": false
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .with_priority(10)
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": "invalid_grant"})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn revoked_token_is_reported_until_the_next_sign_in() {
+        let server = MockServer::start().await;
+        mount_strict_server(&server).await;
+        let dir = tempdir().unwrap();
+        let engine =
+            make_engine_with_token_provider(&server, dir.path(), "revoked", "refresh-1").await;
+        assert_eq!(engine.auth_status(), AuthStatus::SignedIn);
+        assert!(engine.cloud_space_status().await.is_none());
+        assert_eq!(engine.auth_status(), AuthStatus::Rejected);
+
+        engine
+            .sign_in(
+                OAuthState::from_access_token("good-token"),
+                Arc::new(AcceptingStore),
+            )
+            .await
+            .unwrap();
+        assert_eq!(engine.auth_status(), AuthStatus::SignedIn);
+        assert!(engine.cloud_space_status().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn signed_out_engine_sends_nothing_and_keeps_its_queue() {
+        let server = MockServer::start().await;
+        mount_strict_server(&server).await;
+        let dir = tempdir().unwrap();
+        let engine =
+            make_engine_with_token_provider(&server, dir.path(), "good-token", "refresh-1").await;
+        engine.enqueue_mkdir("/Docs").await.unwrap();
+        engine.sign_out().await;
+        assert!(!engine.has_token());
+        let _ = engine.run_once().await;
+        assert!(server.received_requests().await.unwrap().is_empty());
+        engine.retry_delayed_now().await.unwrap();
+        assert!(engine.has_active_or_queued_work().await.unwrap());
+
+        // A late answer from the token storage must not sign the user in again.
+        engine
+            .restore_sign_in(Some((
+                OAuthState::from_access_token("good-token"),
+                Arc::new(AcceptingStore),
+            )))
+            .await;
+        assert_eq!(engine.auth_status(), AuthStatus::SignedOut);
+    }
+
     #[tokio::test]
     async fn sync_directory_once_upserts_items() {
         let server = MockServer::start().await;
