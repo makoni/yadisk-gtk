@@ -17,7 +17,6 @@ use integration_control::{guided_install_instructions, run_auto_install};
 use service_control::{
     ServiceAction, auto_import_oauth_credentials, configure_oauth_credentials, run_service_action,
 };
-use settings::read_settings_snapshot;
 use ui_model::{UiModel, UiStatus};
 use yadisk_integrations::components::IntegrationStatus;
 use yadisk_integrations::i18n;
@@ -176,8 +175,8 @@ fn main() -> anyhow::Result<()> {
         CliMode::Help => unreachable!("help mode returns early"),
     }
     let integration_status = IntegrationStatus::detect();
-    let settings_snapshot = read_settings_snapshot();
     let model = UiModel::collect();
+    let settings_snapshot = model.settings.clone();
     if mode == CliMode::CheckIntegrations {
         println!(
             "Integrations: state={}, details={}",

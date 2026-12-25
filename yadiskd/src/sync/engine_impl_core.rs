@@ -1015,6 +1015,13 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Path, error and time of the next attempt of everything that has failed.
+    pub async fn list_problems(
+        &self,
+    ) -> Result<Vec<(String, Option<String>, Option<i64>)>, EngineError> {
+        Ok(self.index.list_problems().await?)
+    }
+
     /// Repeats what has failed. In a folder nothing else is downloaded.
     pub async fn retry_path(&self, path: &str) -> Result<(), EngineError> {
         let item = self

@@ -23,6 +23,8 @@ pub struct SyncFolder {
     is_unwatched: AtomicBool,
     /// Some files of the cloud cannot be put into the folder.
     is_incomplete: AtomicBool,
+    /// Whether the cloud was read completely since the start or the sign-in.
+    is_listed: AtomicBool,
     mount_seen: std::sync::Mutex<std::time::Instant>,
     /// Grows when another folder takes the place of the watched one.
     generation: AtomicU64,
@@ -47,6 +49,7 @@ impl SyncFolder {
             events_waiting: std::sync::atomic::AtomicUsize::new(0),
             is_unwatched: AtomicBool::new(false),
             is_incomplete: AtomicBool::new(false),
+            is_listed: AtomicBool::new(false),
             mount_seen: std::sync::Mutex::new(std::time::Instant::now()),
             generation: AtomicU64::new(0),
         }

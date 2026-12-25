@@ -1,4 +1,5 @@
-use crate::control_client::{ControlClient, ControlSnapshot};
+use crate::control_client::{ControlClient, ControlSnapshot, Problems};
+use crate::diagnostics::redact_links;
 use crate::service_control::{ServiceStatus, query_daemon_service_status};
 use crate::settings::{SettingsSnapshot, read_settings_snapshot};
 use yadisk_integrations::components::IntegrationStatus;
@@ -24,16 +25,25 @@ pub struct UiModel {
     pub service: Option<ServiceStatus>,
     pub integrations: IntegrationStatus,
     pub settings: SettingsSnapshot,
+    pub problems: Problems,
 }
 
 impl UiModel {
     pub fn collect() -> Self {
-        let control = ControlClient::connect()
-            .ok()
-            .and_then(|dbus| dbus.get_statuses().ok());
+        let client = ControlClient::connect().ok();
+        let control = client.as_ref().and_then(|dbus| dbus.get_statuses().ok());
+        // An older daemon does not know these two.
+        let problems = client
+            .as_ref()
+            .and_then(|dbus| dbus.problems().ok())
+            .unwrap_or_default();
+        let daemon_settings = client.as_ref().and_then(|dbus| dbus.settings().ok());
         let service = query_daemon_service_status().ok();
         let integrations = IntegrationStatus::detect();
-        let settings = read_settings_snapshot();
+        let mut settings = read_settings_snapshot();
+        if let Some(daemon) = daemon_settings {
+            settings = settings.with_daemon(daemon);
+        }
 
         // Without the daemon this is unknown. Reading the token here could ask for
         // the password of the keyring with every refresh.
@@ -84,6 +94,7 @@ impl UiModel {
             service,
             integrations,
             settings,
+            problems,
         }
     }
 }
@@ -167,13 +178,60 @@ fn localize_auth_message(message: &str) -> String {
         }
         "token removed" => tr("Token removed"),
         "auth request cancelled" => tr("Authorization request cancelled"),
-        other => other.to_string(),
+        other => localize_error(other),
+    }
+}
+
+/// Explains the usual errors. Others are shown as they are.
+pub fn localize_error(text: &str) -> String {
+    let has = |parts: &[&str]| parts.iter().any(|part| text.contains(part));
+    if has(&["the sync service is not running"]) {
+        tr("The sync service did not start. Its log tells the reason.")
+    } else if has(&["the sign-in was cancelled"]) {
+        tr("Authorization request cancelled")
+    } else if has(&["failed to save token"]) {
+        tr("Could not save the token. Unlock the keyring and sign in again.")
+    } else if has(&["invalid_grant", "bad_verification_code"]) {
+        tr("The code is wrong or has expired. Start again to get a new one.")
+    } else if has(&["auth session is not started"]) {
+        tr("The sync service was restarted meanwhile. Start again.")
+    } else if has(&["request failed: "]) {
+        tr("Could not reach the server. Check the connection.")
+    } else {
+        redact_links(text)
+    }
+}
+
+/// The reason why a file is not synchronized.
+pub fn describe_problem(error: &str) -> String {
+    let has = |parts: &[&str]| parts.iter().any(|part| error.contains(part));
+    if has(&["exceeds available cloud space", "507"]) {
+        tr("There is not enough space on the Disk")
+    } else if has(&["exceeds server limit", "413"]) {
+        tr("The file is larger than the Disk accepts")
+    } else if has(&["unsupported local entry"]) {
+        tr("Links and special files are not supported")
+    } else if has(&["the name is already taken"]) {
+        tr("The name is already taken in the cloud")
+    } else if has(&["No space left on device"]) {
+        tr("There is not enough space on this computer")
+    } else if has(&["integrity check failed"]) {
+        tr("The file was damaged while downloading")
+    } else if has(&["request failed: ", "transfer stalled"]) {
+        tr("The connection to the server failed")
+    } else if has(&["404", "item not found"]) {
+        tr("The file is no longer in the cloud")
+    } else if has(&["i/o error", "I/O error", "path error"]) {
+        tr("The file cannot be read or written on this computer")
+    } else {
+        tr("The server did not accept the change")
     }
 }
 
 fn localize_daemon_message(message: &str) -> String {
     match message {
         "idle" => tr("Idle"),
+        "reading the cloud" => tr("Reading the list of files in the cloud"),
         "queued or active operations" => tr("Queued or active operations"),
         "cloud space low" => tr("Cloud space is running low"),
         "network unavailable" => tr("Network unavailable"),
@@ -196,6 +254,19 @@ fn localize_daemon_message(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn problems_are_explained_and_links_are_hidden() {
+        assert_eq!(
+            describe_problem("upload size 5 exceeds available cloud space 1"),
+            tr("There is not enough space on the Disk")
+        );
+        assert_eq!(
+            localize_error("authorization failed: api returned 400: invalid_grant"),
+            tr("The code is wrong or has expired. Start again to get a new one.")
+        );
+        assert_eq!(localize_error("odd https://h/secret"), "odd https://h/…");
+    }
 
     #[test]
     fn maps_auth_control_status_values() {

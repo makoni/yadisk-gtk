@@ -24,7 +24,40 @@ pub struct ControlSnapshot {
     pub integration_message: String,
 }
 
+/// What the daemon runs with. Its environment differs from that of the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonSettings {
+    pub sync_root: String,
+    pub cache_root: String,
+    pub remote_root: String,
+    pub cloud_poll_secs: u64,
+    pub worker_loop_ms: u64,
+    pub local_watcher_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub path: String,
+    pub error: String,
+    pub is_retried: bool,
+}
+
+/// Files that could not be synchronized. The list may be shorter than `total`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Problems {
+    pub total: u64,
+    pub files: Vec<Problem>,
+}
+
 pub struct ControlClient {}
+
+/// Only the text of an error from the daemon, without technical names.
+fn readable(err: zbus::Error) -> anyhow::Error {
+    match err {
+        zbus::Error::MethodError(_, Some(text), _) => anyhow::anyhow!(text),
+        err => err.into(),
+    }
+}
 
 impl ControlClient {
     /// Fails right away if the daemon does not run.
@@ -79,9 +112,55 @@ impl ControlClient {
         })
     }
 
+    pub fn settings(&self) -> Result<DaemonSettings> {
+        type Reply = (String, String, String, u64, u64, bool);
+        self.with_proxy(CONTROL_STATUS_TIMEOUT, |proxy| {
+            let (
+                sync_root,
+                cache_root,
+                remote_root,
+                cloud_poll_secs,
+                worker_loop_ms,
+                local_watcher_enabled,
+            ): Reply = proxy.call("GetSettings", &()).map_err(readable)?;
+            Ok(DaemonSettings {
+                sync_root,
+                cache_root,
+                remote_root,
+                cloud_poll_secs,
+                worker_loop_ms,
+                local_watcher_enabled,
+            })
+        })
+    }
+
+    pub fn problems(&self) -> Result<Problems> {
+        self.with_proxy(CONTROL_STATUS_TIMEOUT, |proxy| {
+            let (total, files): (u64, Vec<(String, String, i64)>) =
+                proxy.call("ListProblems", &()).map_err(readable)?;
+            let files = files
+                .into_iter()
+                .map(|(path, error, retry_at)| Problem {
+                    path,
+                    error,
+                    is_retried: retry_at != 0,
+                })
+                .collect();
+            Ok(Problems { total, files })
+        })
+    }
+
+    pub fn retry_problems(&self) -> Result<()> {
+        self.with_proxy(CONTROL_ACTION_TIMEOUT, |proxy| {
+            proxy
+                .call::<_, _, ()>("RetryProblems", &())
+                .map_err(readable)
+        })
+    }
+
     pub fn start_auth(&self) -> Result<String> {
         self.with_proxy(CONTROL_ACTION_TIMEOUT, |proxy| {
-            proxy.call("StartAuth", &()).context("StartAuth failed")
+            proxy.call("StartAuth", &()).map_err(readable)
         })
     }
 
@@ -89,32 +168,26 @@ impl ControlClient {
         self.with_proxy(CONTROL_SUBMIT_AUTH_TIMEOUT, |proxy| {
             proxy
                 .call::<_, _, ()>("SubmitAuthCode", &(code,))
-                .context("SubmitAuthCode failed")
+                .map_err(readable)
         })
     }
 
     pub fn cancel_auth(&self) -> Result<()> {
         self.with_proxy(CONTROL_ACTION_TIMEOUT, |proxy| {
-            proxy
-                .call::<_, _, ()>("CancelAuth", &())
-                .context("CancelAuth failed")
+            proxy.call::<_, _, ()>("CancelAuth", &()).map_err(readable)
         })
     }
 
     pub fn logout(&self) -> Result<()> {
         self.with_proxy(CONTROL_ACTION_TIMEOUT, |proxy| {
-            proxy
-                .call::<_, _, ()>("Logout", &())
-                .context("Logout failed")
+            proxy.call::<_, _, ()>("Logout", &()).map_err(readable)
         })
     }
 
     /// Returns the folder where the files of the previous account are kept.
     pub fn use_current_account(&self) -> Result<String> {
         self.with_proxy(CONTROL_SUBMIT_AUTH_TIMEOUT, |proxy| {
-            proxy
-                .call("UseCurrentAccount", &())
-                .context("UseCurrentAccount failed")
+            proxy.call("UseCurrentAccount", &()).map_err(readable)
         })
     }
 

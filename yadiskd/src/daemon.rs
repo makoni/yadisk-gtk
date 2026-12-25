@@ -23,7 +23,7 @@ use zbus::connection::Builder as ConnectionBuilder;
 use zbus::object_server::SignalEmitter;
 
 use crate::cloud_provider::CloudProvider;
-use crate::dbus_api::{ControlDbusService, SyncDbusService};
+use crate::dbus_api::{ControlDbusService, ReportedSettings, SyncDbusService};
 use crate::storage::{OAuthState, StorageError, TokenStorage, TokenStore};
 use crate::sync::engine::{AuthStatus, EngineError, SyncEngine};
 use crate::sync::index::{FileState, IndexStore, ItemType, LocalFile, TreeEntry};
@@ -197,7 +197,12 @@ impl DaemonRuntime {
                     Arc::clone(&folder),
                     Arc::clone(&daemon_status),
                 )
-                .with_quit(quit_tx.clone()),
+                .with_quit(quit_tx.clone())
+                .with_settings(ReportedSettings {
+                    cloud_poll_secs: self.config.cloud_poll_interval.as_secs(),
+                    worker_loop_ms: self.config.worker_interval.as_millis() as u64,
+                    local_watcher_enabled: self.config.enable_local_watcher,
+                }),
             )?
             .build()
             .await
@@ -337,11 +342,15 @@ impl DaemonRuntime {
         let cloud_sync_error_cloud = Arc::clone(&cloud_sync_error);
         let cloud_space_low_cloud = Arc::clone(&cloud_space_low);
         let network_available_cloud = Arc::clone(&network_available);
+        let folder_cloud = Arc::clone(&folder);
         let shutdown_cloud = shutdown.child_token();
         let cloud_handle = tokio::spawn(async move {
             loop {
                 if shutdown_cloud.is_cancelled() {
                     break;
+                }
+                if !engine_for_cloud.has_token() {
+                    folder_cloud.is_listed.store(false, Ordering::SeqCst);
                 }
                 if !engine_for_cloud.has_token()
                     || !sync_root_available_cloud.load(Ordering::SeqCst)
@@ -357,6 +366,7 @@ impl DaemonRuntime {
                     .await
                 {
                     Ok(delta) => {
+                        folder_cloud.is_listed.store(true, Ordering::SeqCst);
                         if !network_available_cloud.swap(true, Ordering::SeqCst) {
                             eprintln!("[yadiskd] network restored");
                             if let Err(err) = engine_for_cloud.retry_delayed_now().await {
@@ -751,9 +761,11 @@ impl DaemonRuntime {
                     let network_ready = network_available_signal.load(Ordering::SeqCst);
                     let cloud_error = cloud_sync_error_signal.load(Ordering::SeqCst);
                     let cloud_space_warn = cloud_space_low_signal.load(Ordering::SeqCst);
+                    let is_listing = engine_for_signals.has_token()
+                        && !folder_signal.is_listed.load(Ordering::SeqCst);
                     let tray_state = effective_tray_state(
                         &current_states,
-                        has_active_work,
+                        has_active_work || is_listing,
                         sync_root_ready,
                         network_ready,
                         cloud_error,
@@ -790,6 +802,9 @@ impl DaemonRuntime {
                     } else {
                         match tray_state {
                             TraySyncState::Normal => ("running", "idle"),
+                            TraySyncState::Syncing if is_listing && !has_active_work => {
+                                ("busy", "reading the cloud")
+                            }
                             TraySyncState::Syncing => ("busy", "queued or active operations"),
                             TraySyncState::Error => ("error", "sync engine reported an error"),
                         }

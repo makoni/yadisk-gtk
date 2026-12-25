@@ -563,6 +563,20 @@ impl IndexStore {
             .collect()
     }
 
+    pub async fn list_problems(
+        &self,
+    ) -> Result<Vec<(String, Option<String>, Option<i64>)>, IndexError> {
+        Ok(sqlx::query_as(
+            "SELECT i.path, s.last_error, s.retry_at
+             FROM states s
+             JOIN items i ON i.id = s.item_id
+             WHERE s.state = 'error'
+             ORDER BY i.path ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn set_pinned(&self, item_id: i64, pinned: bool) -> Result<(), IndexError> {
         sqlx::query("UPDATE states SET pinned = ?1 WHERE item_id = ?2")
             .bind(if pinned { 1 } else { 0 })

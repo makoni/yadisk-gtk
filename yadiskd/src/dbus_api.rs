@@ -216,7 +216,19 @@ fn map_engine_error(err: EngineError) -> zbus::fdo::Error {
     }
 }
 
+/// What the daemon runs with, for the settings page.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReportedSettings {
+    pub cloud_poll_secs: u64,
+    pub worker_loop_ms: u64,
+    pub local_watcher_enabled: bool,
+}
+
+/// How many problems are reported at once.
+const MAX_REPORTED_PROBLEMS: usize = 100;
+
 pub struct ControlDbusService {
+    settings: ReportedSettings,
     backend: Option<Arc<SyncEngine>>,
     folder: Arc<SyncFolder>,
     daemon_status: Arc<RwLock<(String, String)>>,
@@ -249,6 +261,7 @@ impl ControlDbusService {
         daemon_status: Arc<RwLock<(String, String)>>,
     ) -> Self {
         Self {
+            settings: ReportedSettings::default(),
             backend: Some(engine),
             folder,
             daemon_status,
@@ -261,6 +274,11 @@ impl ControlDbusService {
 
     pub fn with_quit(mut self, quit: tokio::sync::mpsc::UnboundedSender<()>) -> Self {
         self.quit = Some(quit);
+        self
+    }
+
+    pub fn with_settings(mut self, settings: ReportedSettings) -> Self {
+        self.settings = settings;
         self
     }
 
@@ -390,6 +408,7 @@ impl ControlDbusService {
 impl Default for ControlDbusService {
     fn default() -> Self {
         Self {
+            settings: ReportedSettings::default(),
             backend: None,
             folder: Arc::default(),
             daemon_status: Self::daemon_status_handle(),
@@ -718,6 +737,49 @@ impl ControlDbusService {
                 )))
             }
         }
+    }
+
+    /// Sync folder, cache folder, remote root, seconds between listings of the
+    /// cloud, milliseconds between passes of a worker, whether local changes are
+    /// watched.
+    async fn get_settings(&self) -> (String, String, String, u64, u64, bool) {
+        (
+            self.folder.sync_root.to_string_lossy().into_owned(),
+            self.folder.cache_root.to_string_lossy().into_owned(),
+            self.folder.remote_root.clone(),
+            self.settings.cloud_poll_secs,
+            self.settings.worker_loop_ms,
+            self.settings.local_watcher_enabled,
+        )
+    }
+
+    /// The number of files that could not be synchronized, and for the first of
+    /// them the path, the error and when it is tried again (0: not by itself).
+    async fn list_problems(&self) -> zbus::fdo::Result<(u64, Vec<(String, String, i64)>)> {
+        let Some(engine) = &self.backend else {
+            return Ok((0, Vec::new()));
+        };
+        let problems = engine.list_problems().await.map_err(map_engine_error)?;
+        let count = problems.len() as u64;
+        let first = problems
+            .into_iter()
+            .take(MAX_REPORTED_PROBLEMS)
+            .map(|(path, error, retry_at)| (path, error.unwrap_or_default(), retry_at.unwrap_or(0)))
+            .collect();
+        Ok((count, first))
+    }
+
+    /// Tries all files from `ListProblems` again.
+    async fn retry_problems(&self) -> zbus::fdo::Result<()> {
+        if let Some(engine) = &self.backend {
+            for (path, _, _) in engine.list_problems().await.map_err(map_engine_error)? {
+                match engine.retry_path(&path).await {
+                    Ok(()) | Err(EngineError::MissingItem(_)) => {}
+                    Err(err) => return Err(map_engine_error(err)),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Stops the daemon. A systemd unit is not started again after this.

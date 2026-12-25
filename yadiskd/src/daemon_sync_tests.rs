@@ -970,8 +970,13 @@ async fn retrying_a_folder_downloads_only_what_has_failed() {
         state("disk:/D").await.unwrap(),
         Some(PathDisplayState::Error)
     );
+    let problems = h.engine.list_problems().await.unwrap();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].0, "disk:/D/a.txt");
+    assert!(problems[0].1.as_ref().unwrap().contains("404"));
     h.fail("/download", None);
     h.engine.retry_path("disk:/D").await.unwrap();
+    assert!(h.engine.list_problems().await.unwrap().is_empty());
     h.settle().await;
     let state = |path| h.engine.state_for_path(path);
     assert_eq!(
@@ -982,6 +987,7 @@ async fn retrying_a_folder_downloads_only_what_has_failed() {
         state("disk:/D/b.txt").await.unwrap(),
         Some(PathDisplayState::CloudOnly)
     );
+    assert!(h.engine.list_problems().await.unwrap().is_empty());
     // Nothing is left to repeat.
     h.engine.retry_path("disk:/D").await.unwrap();
     h.settle().await;
