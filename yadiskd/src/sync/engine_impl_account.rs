@@ -29,7 +29,11 @@ impl SyncEngine {
             return Ok(());
         }
         // Signing in waits, so the answer is about the current token.
-        let _signing_in = self.sign_in_lock.lock().await;
+        let _signing_in = tokio::select! {
+            biased;
+            _ = current_interrupt().cancelled_owned() => return Err(EngineError::Interrupted),
+            guard = self.sign_in_lock.lock() => guard,
+        };
         match self.account_check() {
             AccountCheck::Same => return Ok(()),
             AccountCheck::Other { .. } => return Err(EngineError::OtherAccount),

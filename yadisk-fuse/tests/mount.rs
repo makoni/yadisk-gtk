@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,9 @@ mod fake_disk;
 struct Direct {
     engine: Arc<SyncEngine>,
     runtime: tokio::runtime::Handle,
+    /// How many answers to `commit_file` get lost although the work is done.
+    lost_answers: Arc<AtomicU32>,
+    is_down: Arc<AtomicBool>,
 }
 
 impl Daemon for Direct {
@@ -31,9 +35,16 @@ impl Daemon for Direct {
     }
 
     fn commit_file(&self, path: &str, staged: &Path, base: Option<&str>) -> anyhow::Result<()> {
-        Ok(self
-            .runtime
-            .block_on(self.engine.commit_file(path, staged, base))?)
+        anyhow::ensure!(!self.is_down.load(Ordering::SeqCst), "no daemon");
+        self.runtime
+            .block_on(self.engine.commit_file(path, staged, base))?;
+        let lost = self
+            .lost_answers
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+        anyhow::ensure!(lost.is_err(), "timeout");
+        Ok(())
     }
 
     fn make_directory(&self, path: &str) -> anyhow::Result<()> {
@@ -55,7 +66,11 @@ struct Mounted {
     cache: TempDir,
     root: TempDir,
     session: Option<fuser::BackgroundSession>,
+    save_all: Box<dyn Fn() + Sync>,
     runtime: Runtime,
+    index: IndexStore,
+    lost_answers: Arc<AtomicU32>,
+    is_down: Arc<AtomicBool>,
     _server: MockServer,
 }
 
@@ -90,30 +105,70 @@ impl Mounted {
             index.clone(),
             cache.path().to_path_buf(),
         ));
-        let daemon = Direct {
-            engine: Arc::clone(&engine),
-            runtime: runtime.handle().clone(),
-        };
-        let fs = YadiskFs::new(
-            Runtime::new().unwrap(),
-            index,
-            cache.path().to_path_buf(),
-            "disk:/",
-            Box::new(daemon),
-            Arc::new(StateChanges::default()),
-        );
-        let session = fuser::spawn_mount2(fs, root.path(), &fuser::Config::default()).unwrap();
-        let mounted = Self {
+        let mut mounted = Self {
             disk,
             engine,
             cache,
             root,
-            session: Some(session),
+            session: None,
+            save_all: Box::new(|| {}),
             runtime,
+            index,
+            lost_answers: Arc::default(),
+            is_down: Arc::default(),
             _server: server,
         };
+        mounted.mount();
         mounted.poll();
         mounted
+    }
+
+    fn mount(&mut self) {
+        let daemon = Direct {
+            engine: Arc::clone(&self.engine),
+            runtime: self.runtime.handle().clone(),
+            lost_answers: Arc::clone(&self.lost_answers),
+            is_down: Arc::clone(&self.is_down),
+        };
+        let fs = YadiskFs::new(
+            Runtime::new().unwrap(),
+            self.index.clone(),
+            self.cache.path().to_path_buf(),
+            "disk:/",
+            Box::new(daemon),
+            Arc::new(StateChanges::default()),
+        );
+        self.save_all = Box::new(fs.saver());
+        let config = fuser::Config::default();
+        self.session = Some(fuser::spawn_mount2(fs, self.root.path(), &config).unwrap());
+    }
+
+    /// Stops the mount the way the service does. Files that are open keep it
+    /// alive until the process ends, here until the session is joined.
+    fn unmount(&mut self) -> fuser::BackgroundSession {
+        (self.save_all)();
+        let status = std::process::Command::new("fusermount3")
+            .args(["-u", "-z", "--"])
+            .arg(self.root.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        self.session.take().unwrap()
+    }
+
+    fn update_remotely(&self, path: &str, content: &[u8]) {
+        self.wait_for_uploads();
+        self.disk.0.lock().unwrap().put(path, Some(content));
+        self.poll();
+    }
+
+    fn wait_for_uploads(&self) {
+        eventually(|| {
+            !self
+                .runtime
+                .block_on(self.engine.has_active_or_queued_work())
+                .unwrap()
+        });
     }
 
     fn path(&self, path: &str) -> PathBuf {
@@ -623,4 +678,218 @@ fn replacing_a_file_makes_no_conflict() {
         fs::write(mounted.path("a.txt"), content).unwrap();
     }
     eventually(|| mounted.remote() == [file("disk:/a.txt", b"third")]);
+}
+
+#[test]
+fn update_from_the_cloud_is_seen_while_the_old_version_is_open() {
+    for new in [&b"NEW"[..], b"NEW-CONTENT-THAT-IS-LONGER"] {
+        let mounted = Mounted::new(&[("disk:/a.txt", Some(b"0123456789"))]);
+        mounted.start_worker();
+        let path = mounted.path("a.txt");
+        let mut viewer = fs::File::open(&path).unwrap();
+        let mut start = [0; 2];
+        viewer.read_exact(&mut start).unwrap();
+
+        mounted.update_remotely("disk:/a.txt", new);
+        eventually(|| fs::read(&path).unwrap() == new);
+        assert_eq!(fs::metadata(&path).unwrap().len(), new.len() as u64);
+        let mut rest = Vec::new();
+        viewer.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"23456789");
+
+        append(&path);
+        let expected = [new, b" again"].concat();
+        eventually(|| mounted.remote() == [file("disk:/a.txt", &expected)]);
+    }
+}
+
+#[test]
+fn overwriting_a_file_that_is_not_downloaded_makes_no_conflict() {
+    let names = ["direct", "saved", "moved", "evicted"];
+    let paths = names.map(|name| format!("disk:/{name}"));
+    let remote = paths
+        .each_ref()
+        .map(|path| (path.as_str(), Some(&b"old"[..])));
+    let mounted = Mounted::new(&remote);
+    mounted.start_worker();
+    assert_eq!(fs::read(mounted.path("evicted")).unwrap(), b"old");
+    mounted.wait_for_uploads();
+    mounted
+        .runtime
+        .block_on(mounted.engine.evict_path("disk:/evicted"))
+        .unwrap();
+
+    fs::write(mounted.path("direct"), b"new").unwrap();
+    fs::write(mounted.path(".goutputstream-1"), b"new").unwrap();
+    fs::rename(mounted.path(".goutputstream-1"), mounted.path("saved")).unwrap();
+    fs::write(mounted.path("finished"), b"new").unwrap();
+    mounted.wait_for_uploads();
+    fs::rename(mounted.path("finished"), mounted.path("moved")).unwrap();
+    fs::write(mounted.path("evicted"), b"new").unwrap();
+
+    let mut expected = paths.each_ref().map(|path| file(path, b"new")).to_vec();
+    expected.sort();
+    eventually(|| mounted.remote() == expected);
+    mounted.wait_for_uploads();
+    mounted.poll();
+    assert_eq!(mounted.remote(), expected);
+}
+
+#[test]
+fn lost_answer_to_a_save_does_not_break_the_file() {
+    let mounted = Mounted::new(&[]);
+    mounted.start_worker();
+    let path = mounted.path("a.txt");
+    mounted.lost_answers.store(1, Ordering::SeqCst);
+    let mut open = fs::File::create(&path).unwrap();
+    open.write_all(b"first").unwrap();
+    let _ = close_file(open.try_clone().unwrap());
+    eventually(|| mounted.remote() == [file("disk:/a.txt", b"first")]);
+
+    open.write_all(b" second").unwrap();
+    drop(open);
+    eventually(|| mounted.remote() == [file("disk:/a.txt", b"first second")]);
+    append(&path);
+    eventually(|| mounted.remote() == [file("disk:/a.txt", b"first second again")]);
+    eventually(|| mounted.staged() == 0);
+}
+
+/// Unlike `drop`, tells the result.
+fn close_file(file: fs::File) -> std::io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    // SAFETY: the descriptor is owned and not used again.
+    match unsafe { libc::close(file.into_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[test]
+fn stalled_network_holds_up_neither_saving_nor_listing() {
+    let mounted = Mounted::new(&[("disk:/a.txt", Some(b"v1")), ("disk:/dir", None)]);
+    mounted.start_worker();
+    let path = mounted.path("a.txt");
+    assert_eq!(fs::read(&path).unwrap(), b"v1");
+    mounted.wait_for_uploads();
+    mounted.disk.0.lock().unwrap().delay = Duration::from_secs(20);
+    fs::write(&path, b"save1").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let start = Instant::now();
+    fs::write(&path, b"save2").unwrap();
+    assert!(mounted.names("dir").is_empty());
+    fs::rename(&path, mounted.path("b.txt")).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+
+    mounted.disk.0.lock().unwrap().delay = Duration::ZERO;
+    // The first attempts are interrupted, the last one may be waiting still.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while mounted.remote() != [file("disk:/b.txt", b"save2"), dir("disk:/dir")] {
+        assert!(Instant::now() < deadline, "{:?}", mounted.remote());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn open_files_are_saved_when_the_mount_stops() {
+    let mut mounted = Mounted::new(&[]);
+    let mut report = fs::File::create(mounted.path("report.txt")).unwrap();
+    report.write_all(b"important").unwrap();
+    fs::write(mounted.path("notes.txt~"), b"backup").unwrap();
+    let stopped = mounted.unmount();
+    mounted.work();
+    assert_eq!(mounted.remote(), [file("disk:/report.txt", b"important")]);
+
+    drop(report);
+    // The kernel may also report that the connection was aborted.
+    let _ = stopped.join();
+    mounted.mount();
+    assert_eq!(mounted.names(""), ["notes.txt~", "report.txt"]);
+    assert_eq!(fs::read(mounted.path("notes.txt~")).unwrap(), b"backup");
+}
+
+#[test]
+fn changes_the_daemon_did_not_take_come_back_after_a_restart() {
+    let mut mounted = Mounted::new(&[("disk:/report.txt", Some(b"old"))]);
+    mounted.start_worker();
+    assert_eq!(fs::read(mounted.path("report.txt")).unwrap(), b"old");
+    mounted.wait_for_uploads();
+    let mut report = fs::OpenOptions::new()
+        .append(true)
+        .open(mounted.path("report.txt"))
+        .unwrap();
+    report.write_all(b" and new").unwrap();
+    let mut deleted = fs::File::create(mounted.path("deleted.txt")).unwrap();
+    deleted.write_all(b"unwanted").unwrap();
+    fs::remove_file(mounted.path("deleted.txt")).unwrap();
+    mounted.is_down.store(true, Ordering::SeqCst);
+    let stopped = mounted.unmount();
+    drop((report, deleted));
+    // The kernel may also report that the connection was aborted.
+    let _ = stopped.join();
+
+    mounted.is_down.store(false, Ordering::SeqCst);
+    mounted.mount();
+    let names = mounted.names("");
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names[0].starts_with("report (recovered "), "{names:?}");
+    assert_eq!(fs::read(mounted.path(&names[0])).unwrap(), b"old and new");
+    assert_eq!(fs::read(mounted.path("report.txt")).unwrap(), b"old");
+    // Handed over by the next retry.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while mounted.remote().len() < 2 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eventually(|| mounted.staged() == 0);
+}
+
+#[test]
+fn file_truncated_by_path_is_uploaded_while_a_reader_has_it_open() {
+    let mounted = Mounted::new(&[("disk:/a.txt", Some(b"0123456789"))]);
+    mounted.start_worker();
+    let path = mounted.path("a.txt");
+    let mut viewer = fs::File::open(&path).unwrap();
+    viewer.read_exact(&mut [0; 2]).unwrap();
+    let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: the name ends with a zero byte.
+    assert_eq!(unsafe { libc::truncate(name.as_ptr(), 3) }, 0);
+    eventually(|| mounted.remote() == [file("disk:/a.txt", b"012")]);
+}
+
+#[test]
+fn deleted_file_can_still_be_read_by_whoever_opened_it() {
+    let mounted = Mounted::new(&[("disk:/a.txt", Some(b"data"))]);
+    mounted.start_worker();
+    assert_eq!(fs::read(mounted.path("a.txt")).unwrap(), b"data");
+    eventually(|| mounted.staged() == 0);
+    let mut open = fs::File::open(mounted.path("a.txt")).unwrap();
+    fs::remove_file(mounted.path("a.txt")).unwrap();
+    let mut content = Vec::new();
+    open.read_to_end(&mut content).unwrap();
+    assert_eq!(content, b"data");
+}
+
+#[test]
+fn refuses_long_names_and_a_local_trash() {
+    let mounted = Mounted::new(&[]);
+    let long = "я".repeat(128);
+    assert_eq!(
+        os_error(fs::write(mounted.path(&long), b"x")),
+        libc::ENAMETOOLONG
+    );
+    assert_eq!(
+        os_error(fs::create_dir(mounted.path(&long))),
+        libc::ENAMETOOLONG
+    );
+    assert_eq!(
+        os_error(fs::create_dir(mounted.path(".Trash-1000"))),
+        libc::EPERM
+    );
+    fs::create_dir(mounted.path("dir")).unwrap();
+    fs::create_dir(mounted.path("dir/.Trash-1000")).unwrap();
 }

@@ -1736,3 +1736,51 @@ async fn maintenance_of_the_service_does_not_undo_changes() {
     h.finish().await;
     assert_eq!(h.remote(), [file("disk:/b.txt", b"A")]);
 }
+
+#[tokio::test]
+async fn renaming_over_a_file_that_is_not_downloaded_makes_no_conflict() {
+    let h = Harness::start(&[("disk:/report.txt", Some(b"old"))]).await;
+    h.save("disk:/new.txt", b"new").await;
+    h.work().await;
+    h.poll().await;
+    h.engine
+        .rename_path("disk:/new.txt", "disk:/report.txt")
+        .await
+        .unwrap();
+    h.finish().await;
+    assert_eq!(h.remote(), [file("disk:/report.txt", b"new")]);
+}
+
+#[tokio::test]
+async fn changing_a_file_does_not_wait_for_a_stalled_server() {
+    let h = Harness::start(&[("disk:/a.txt", Some(b"A")), ("disk:/b.txt", Some(b"B"))]).await;
+    h.download_all(&["disk:/a.txt"]).await;
+    h.save("disk:/a.txt", b"mine").await;
+    h.engine.enqueue_download("disk:/b.txt").await.unwrap();
+    h.disk.0.lock().unwrap().delay = Duration::from_secs(30);
+
+    // One operation is interrupted by a rename, the other by a new version.
+    let changes = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        h.engine
+            .rename_path("disk:/b.txt", "disk:/c.txt")
+            .await
+            .unwrap();
+        h.save("disk:/a.txt", b"mine again").await;
+        h.disk.0.lock().unwrap().delay = Duration::ZERO;
+    };
+    let started = std::time::Instant::now();
+    let (first, second, ()) = tokio::join!(h.engine.run_once(), h.engine.run_once(), changes);
+    assert!(first.unwrap() && second.unwrap());
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    h.finish().await;
+    assert_eq!(
+        h.remote(),
+        [
+            file("disk:/a.txt", b"mine again"),
+            file("disk:/c.txt", b"B")
+        ]
+    );
+    assert_eq!(h.cached("disk:/c.txt").as_deref(), Some(&b"B"[..]));
+}

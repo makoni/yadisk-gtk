@@ -126,6 +126,7 @@ mod app {
             Box::new(daemon),
             changes,
         );
+        let save_all = fs.saver();
         let mut config = fuser::Config::default();
         config.mount_options = vec![
             MountOption::FSName(FUSE_MOUNT_NAME.to_string()),
@@ -155,6 +156,7 @@ mod app {
         if session.guard.is_finished() {
             return Ok(session.join()?);
         }
+        save_all();
         // Lazily: the folder may be open in a file manager.
         unmount(&mountpoint)?;
         eprintln!("[yadisk-fuse] unmounted");

@@ -76,6 +76,9 @@ impl SyncEngine {
         self.unregister_transfer_token(path);
         match transfer_result {
             Ok(()) => {}
+            Err(TransferError::Cancelled) if current_interrupt().is_cancelled() => {
+                return Err(EngineError::Interrupted);
+            }
             Err(TransferError::Cancelled) => {
                 // The previous version, if there was one, is still in the cache.
                 let state = if item.last_synced_hash.is_some() && target.is_file() {
@@ -344,6 +347,9 @@ impl SyncEngine {
         self.unregister_transfer_token(path);
         match transfer_result {
             Ok(()) => {}
+            Err(TransferError::Cancelled) if current_interrupt().is_cancelled() => {
+                return Err(EngineError::Interrupted);
+            }
             Err(TransferError::Cancelled) => {
                 self.index
                     .set_state_with_meta(
@@ -702,7 +708,12 @@ impl SyncEngine {
                 OperationStatus::Failure => return Err(EngineError::OperationFailed),
                 OperationStatus::InProgress if Instant::now() > deadline => break,
                 OperationStatus::InProgress => {
-                    tokio::time::sleep(self.backoff.delay(attempt)).await;
+                    // The next request notices an interruption.
+                    let _ = tokio::time::timeout(
+                        self.backoff.delay(attempt),
+                        current_interrupt().cancelled_owned(),
+                    )
+                    .await;
                 }
             }
         }

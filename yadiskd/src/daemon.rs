@@ -28,6 +28,7 @@ use crate::storage::{OAuthState, StorageError, TokenStorage, TokenStore};
 use crate::sync::engine::{AuthStatus, EngineError, SyncEngine};
 use crate::sync::index::{FileState, IndexStore, ItemType, LocalFile, TreeEntry};
 use crate::sync::local_watcher::{LocalEvent, start_notify_watcher};
+use crate::sync::staging::leftovers;
 use crate::token_provider::{TokenProvider, TokenProviderError};
 use crate::tray::{TraySyncState, run_status_tray};
 use yadisk_integrations::preferences::{load_ui_preferences, resolve_effective_language};

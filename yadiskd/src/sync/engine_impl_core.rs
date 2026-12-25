@@ -452,16 +452,27 @@ impl SyncEngine {
         self.enqueue_delete_locked(path).await
     }
 
-    /// Stops workers from touching `paths`: cancels related transfers and waits
-    /// for related running operations. No new operation starts while the
+    /// Stops workers from touching `paths`: related operations stop waiting for
+    /// the network and go back to the queue. No new operation starts while the
     /// returned guard is alive.
     pub(crate) async fn quiesce_paths(&self, paths: &[&str]) -> AsyncMutexGuard<'_, ()> {
+        self.quiescing.fetch_add(1, Ordering::SeqCst);
+        let _quiescing = Quiescing(&self.quiescing);
         loop {
             let guard = self.structure_lock.lock().await;
             if !self.is_op_running_for(paths) {
                 return guard;
             }
-            self.cancel_transfers_overlapping(paths);
+            self.running_ops
+                .lock()
+                .expect("running ops mutex poisoned")
+                .iter()
+                .filter(|op| {
+                    op.paths
+                        .iter()
+                        .any(|running| paths.iter().any(|path| paths_overlap(running, path)))
+                })
+                .for_each(|op| op.interrupt.cancel());
             // A running operation may need the lock to finish.
             drop(guard);
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -500,8 +511,10 @@ impl SyncEngine {
 
     /// Takes the next operation that does not interfere with the running ones.
     /// Must be called under `structure_lock`.
-    async fn start_next_op(&self) -> Result<Option<(Operation, RunningOpGuard<'_>)>, EngineError> {
-        if self.is_move_running() {
+    async fn start_next_op(
+        &self,
+    ) -> Result<Option<(Operation, CancellationToken, RunningOpGuard<'_>)>, EngineError> {
+        if self.is_move_running() || self.quiescing.load(Ordering::SeqCst) > 0 {
             return Ok(None);
         }
         let running: Vec<String> = self
@@ -542,6 +555,7 @@ impl SyncEngine {
         if let Some(payload) = move_payload(&op) {
             paths = vec![payload.from, payload.path];
         }
+        let interrupt = CancellationToken::new();
         let id = self.next_running_id.fetch_add(1, Ordering::Relaxed);
         self.running_ops
             .lock()
@@ -550,8 +564,9 @@ impl SyncEngine {
                 id,
                 is_move: op.kind == OperationKind::Move,
                 paths,
+                interrupt: interrupt.clone(),
             });
-        Ok(Some((op, RunningOpGuard { engine: self, id })))
+        Ok(Some((op, interrupt, RunningOpGuard { engine: self, id })))
     }
 
     /// Prepares the queue left by the previous run. Must be called before the
@@ -699,6 +714,17 @@ impl SyncEngine {
             && let Some(target) = self.index.get_item_by_path(to).await?
             && target.item_type == ItemType::File
         {
+            // The user replaces the version that is in the cloud now, although it
+            // was not downloaded.
+            let target_state = self.index.get_state(target.id).await?;
+            if target.last_synced_hash.is_none()
+                && target.hash.is_some()
+                && !target_state.is_some_and(|state| state.dirty)
+            {
+                self.index
+                    .set_synced_version(target.id, target.hash.as_deref(), target.modified)
+                    .await?;
+            }
             self.enqueue_delete_locked(from).await?;
             return self.enqueue_upload(to).await;
         }
@@ -1250,7 +1276,7 @@ impl SyncEngine {
         if !self.is_account_confirmed() {
             return Ok(false);
         }
-        let (op, _running) = {
+        let (op, interrupt, _running) = {
             let _structure = self.structure_lock.lock().await;
             let Some(started) = self.start_next_op().await? else {
                 return Ok(false);
@@ -1260,18 +1286,33 @@ impl SyncEngine {
         eprintln!("[yadiskd] op start: kind={:?} path={}", op.kind, op.path);
 
         // Boxed to keep the future small enough for the stack of a worker thread.
-        let result = match op.kind.clone() {
-            OperationKind::Download => Box::pin(self.execute_download(&op.path)).await,
-            OperationKind::Upload => Box::pin(self.execute_upload(&op.path)).await,
-            OperationKind::Mkdir => Box::pin(self.execute_mkdir(&op.path)).await,
-            OperationKind::Delete => Box::pin(self.execute_delete(&op.path)).await,
-            OperationKind::Move => {
-                if let Some(payload) = move_payload(&op).filter(|payload| payload.index_relocated) {
-                    return Box::pin(self.run_relocated_move(&op, &payload)).await;
+        let relocated = move_payload(&op).filter(|payload| payload.index_relocated);
+        let execute = async {
+            match (&op.kind, &relocated) {
+                (OperationKind::Download, _) => Box::pin(self.execute_download(&op.path)).await,
+                (OperationKind::Upload, _) => Box::pin(self.execute_upload(&op.path)).await,
+                (OperationKind::Mkdir, _) => Box::pin(self.execute_mkdir(&op.path)).await,
+                (OperationKind::Delete, _) => Box::pin(self.execute_delete(&op.path)).await,
+                (OperationKind::Move, Some(payload)) => {
+                    Box::pin(self.execute_relocated_move(payload)).await
                 }
-                Box::pin(self.execute_move_like_op(&op)).await
+                (OperationKind::Move, None) => Box::pin(self.execute_move_like_op(&op)).await,
             }
         };
+        let result = INTERRUPT.scope(interrupt, execute).await;
+        if matches!(result, Err(EngineError::Interrupted)) {
+            // As after a crash: the operation runs again from the start, and
+            // finds out how far the server has got.
+            self.index.release_op(&op).await?;
+            eprintln!(
+                "[yadiskd] op interrupted: kind={:?} path={}",
+                op.kind, op.path
+            );
+            return Ok(true);
+        }
+        if let Some(payload) = &relocated {
+            return Box::pin(self.finish_relocated_move(&op, payload, result)).await;
+        }
 
         if let Err(err) = result {
             if let Some(retry_at) = next_retry_at(&err, op.attempt) {
@@ -1429,12 +1470,13 @@ impl SyncEngine {
         Ok(())
     }
 
-    async fn run_relocated_move(
+    async fn finish_relocated_move(
         &self,
         op: &Operation,
         payload: &MovePayload,
+        result: Result<(), EngineError>,
     ) -> Result<bool, EngineError> {
-        let Err(err) = self.execute_relocated_move(payload).await else {
+        let Err(err) = result else {
             self.index.complete_op(op).await?;
             self.structure_epoch.fetch_add(1, Ordering::SeqCst);
             eprintln!(

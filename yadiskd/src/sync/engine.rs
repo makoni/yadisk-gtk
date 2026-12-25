@@ -49,6 +49,8 @@ pub enum EngineError {
     MissingItem(String),
     #[error("operation failed")]
     OperationFailed,
+    #[error("interrupted by a change of the same files")]
+    Interrupted,
     #[error("upload size {size} exceeds server limit {max_size}")]
     UploadTooLarge { size: u64, max_size: u64 },
     #[error("upload size {size} exceeds available cloud space {available}")]
@@ -79,6 +81,16 @@ pub enum AuthStatus {
     OtherAccount,
 }
 
+tokio::task_local! {
+    /// Stops the current operation while it waits for the network, but never in
+    /// the middle of a change to the index or the cache.
+    static INTERRUPT: CancellationToken;
+}
+
+fn current_interrupt() -> CancellationToken {
+    INTERRUPT.try_with(Clone::clone).unwrap_or_default()
+}
+
 pub struct SyncEngine {
     client: YadiskClient,
     token_provider: Option<Arc<AsyncMutex<TokenProvider>>>,
@@ -98,6 +110,8 @@ pub struct SyncEngine {
     /// Operations being executed.
     running_ops: Mutex<Vec<RunningOp>>,
     next_running_id: AtomicU64,
+    /// How many callers of `quiesce_paths` are waiting.
+    quiescing: AtomicU64,
     /// When operations on a path ended. A remote listing requested earlier may
     /// describe the path as it was before.
     finished_ops: Mutex<HashMap<String, Instant>>,
@@ -110,6 +124,16 @@ struct RunningOp {
     id: u64,
     is_move: bool,
     paths: Vec<String>,
+    interrupt: CancellationToken,
+}
+
+/// Keeps new operations from starting while somebody waits for running ones.
+struct Quiescing<'a>(&'a AtomicU64);
+
+impl Drop for Quiescing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Removes a running operation even when its worker task is aborted.
@@ -269,6 +293,7 @@ impl SyncEngine {
             structure_lock: AsyncMutex::new(()),
             running_ops: Mutex::new(Vec::new()),
             next_running_id: AtomicU64::new(0),
+            quiescing: AtomicU64::new(0),
             finished_ops: Mutex::new(HashMap::new()),
             structure_epoch: AtomicU64::new(0),
         }
@@ -427,7 +452,7 @@ impl SyncEngine {
     }
 
     fn register_transfer_token(&self, path: &str) -> CancellationToken {
-        let token = CancellationToken::new();
+        let token = current_interrupt().child_token();
         let mut map = self
             .active_transfers
             .lock()
@@ -528,7 +553,19 @@ impl SyncEngine {
         self.call(call, false).await
     }
 
-    async fn call<T, F, Fut>(&self, mut call: F, same_account: bool) -> Result<T, EngineError>
+    async fn call<T, F, Fut>(&self, call: F, same_account: bool) -> Result<T, EngineError>
+    where
+        F: FnMut(YadiskClient) -> Fut,
+        Fut: Future<Output = Result<T, yadisk_core::YadiskError>>,
+    {
+        tokio::select! {
+            biased;
+            _ = current_interrupt().cancelled_owned() => Err(EngineError::Interrupted),
+            result = self.send(call, same_account) => result,
+        }
+    }
+
+    async fn send<T, F, Fut>(&self, mut call: F, same_account: bool) -> Result<T, EngineError>
     where
         F: FnMut(YadiskClient) -> Fut,
         Fut: Future<Output = Result<T, yadisk_core::YadiskError>>,
@@ -570,10 +607,21 @@ impl SyncEngine {
             return Ok((self.client.clone(), String::new()));
         };
         let token = {
-            let mut provider = provider.lock().await;
-            match rejected {
-                Some(used) => provider.replace_rejected(used).await,
-                None => provider.valid_access_token().await,
+            // In a task of its own: an interrupted operation must not lose a new
+            // refresh token, the previous one is invalid by then.
+            let provider = Arc::clone(provider);
+            let rejected = rejected.map(str::to_string);
+            let token = tokio::spawn(async move {
+                let mut provider = provider.lock().await;
+                match rejected {
+                    Some(used) => provider.replace_rejected(&used).await,
+                    None => provider.valid_access_token().await,
+                }
+            });
+            match token.await {
+                Ok(token) => token,
+                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                Err(_) => return Err(EngineError::OperationFailed),
             }
         };
         if token.as_ref().is_err_and(TokenProviderError::needs_sign_in) {
