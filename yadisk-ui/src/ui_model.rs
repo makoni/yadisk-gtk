@@ -1,17 +1,8 @@
 use crate::control_client::{ControlClient, ControlSnapshot};
 use crate::service_control::{ServiceStatus, query_daemon_service_status};
 use crate::settings::{SettingsSnapshot, read_settings_snapshot};
-use keyring_core::{Entry, Error as KeyringError};
 use yadisk_integrations::components::IntegrationStatus;
 use yadisk_integrations::i18n::tr;
-use yadisk_integrations::ids::KEYRING_SERVICE;
-
-const TOKEN_KEY: &str = "yadisk_token";
-const TOKEN_STORAGE_DIR: &str = "yadisk-gtk";
-const TOKEN_PORTAL_DIR: &str = "secret-portal";
-const TOKEN_FILENAME: &str = "yadisk_token.portal";
-const ENABLE_SECRET_PORTAL_ENV: &str = "YADISK_ENABLE_SECRET_PORTAL";
-const DISABLE_SECRET_PORTAL_ENV: &str = "YADISK_DISABLE_SECRET_PORTAL";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiStatus {
@@ -44,18 +35,25 @@ impl UiModel {
         let integrations = IntegrationStatus::detect();
         let settings = read_settings_snapshot();
 
-        let (auth_status, auth_summary) =
-            control
-                .as_ref()
-                .map_or_else(detect_local_auth_state, |snapshot| {
-                    (
-                        map_auth_control_status(snapshot.auth_state.as_str()),
-                        format_control_summary(
-                            snapshot.auth_state.as_str(),
-                            localize_auth_message(snapshot.auth_message.as_str()),
-                        ),
-                    )
-                });
+        // Without the daemon this is unknown. Reading the token here could ask for
+        // the password of the keyring with every refresh.
+        let (auth_status, auth_summary) = control.as_ref().map_or_else(
+            || {
+                (
+                    UiStatus::Unknown,
+                    tr("Start the sync service to see the account."),
+                )
+            },
+            |snapshot| {
+                (
+                    map_auth_control_status(snapshot.auth_state.as_str()),
+                    format_control_summary(
+                        snapshot.auth_state.as_str(),
+                        localize_auth_message(snapshot.auth_message.as_str()),
+                    ),
+                )
+            },
+        );
         let daemon_status = control
             .as_ref()
             .map(|snapshot| map_daemon_control_status(snapshot.daemon_state.as_str()))
@@ -127,75 +125,6 @@ fn map_integration_status(integration_status: &IntegrationStatus) -> UiStatus {
     }
 }
 
-fn detect_local_auth_state() -> (UiStatus, String) {
-    if std::env::var("YADISK_TOKEN")
-        .ok()
-        .is_some_and(|token| !token.trim().is_empty())
-    {
-        return (
-            UiStatus::Ready,
-            format_control_summary("authorized", tr("YADISK_TOKEN environment variable is set")),
-        );
-    }
-
-    if uses_secret_portal() {
-        let has_portal_token = dirs::config_dir()
-            .map(|base| {
-                base.join(TOKEN_STORAGE_DIR)
-                    .join(TOKEN_PORTAL_DIR)
-                    .join(TOKEN_FILENAME)
-            })
-            .is_some_and(|path| path.is_file());
-        return if has_portal_token {
-            (
-                UiStatus::Ready,
-                format_control_summary("authorized", tr("Saved token found in portal storage")),
-            )
-        } else {
-            (
-                UiStatus::NeedsSetup,
-                format_control_summary("unauthorized", tr("Token is missing in portal storage")),
-            )
-        };
-    }
-
-    let entry = match keyring_entry() {
-        Ok(entry) => entry,
-        Err(err) => {
-            return (
-                UiStatus::Error,
-                format_control_summary(
-                    "error",
-                    format!("{} ({err})", tr("Failed to access keyring entry")),
-                ),
-            );
-        }
-    };
-
-    match entry.get_password() {
-        Ok(_) => (
-            UiStatus::Ready,
-            format_control_summary("authorized", tr("Saved token found in keyring")),
-        ),
-        Err(KeyringError::NoEntry) => (
-            UiStatus::NeedsSetup,
-            format_control_summary("unauthorized", tr("Token is missing in keyring")),
-        ),
-        Err(err) => (
-            UiStatus::Error,
-            format_control_summary(
-                "error",
-                format!("{} ({err})", tr("Failed to read keyring token")),
-            ),
-        ),
-    }
-}
-
-fn keyring_entry() -> Result<Entry, KeyringError> {
-    keyring_core::set_default_store(dbus_secret_service_keyring_store::Store::new()?);
-    Entry::new(KEYRING_SERVICE, TOKEN_KEY)
-}
-
 fn format_control_summary(state: &str, message: String) -> String {
     format!("{}: {}", localize_state_label(state), message)
 }
@@ -262,31 +191,6 @@ fn localize_daemon_message(message: &str) -> String {
         "sync engine reported an error" => tr("Sync engine reported an error"),
         other => other.to_string(),
     }
-}
-
-fn uses_secret_portal() -> bool {
-    if env_flag(DISABLE_SECRET_PORTAL_ENV) {
-        return false;
-    }
-    if env_flag(ENABLE_SECRET_PORTAL_ENV) {
-        return true;
-    }
-    std::env::var("FLATPAK_ID").is_ok()
-        || std::env::var("CONTAINER")
-            .ok()
-            .is_some_and(|value| value.eq_ignore_ascii_case("flatpak"))
-}
-
-fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|value| {
-            matches!(
-                value.as_str(),
-                "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "Yes" | "on" | "ON" | "On"
-            )
-        })
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

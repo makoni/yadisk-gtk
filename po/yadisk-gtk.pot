@@ -179,9 +179,6 @@ msgstr ""
 msgid "Failed"
 msgstr ""
 
-msgid "Failed to access keyring entry"
-msgstr ""
-
 msgid "Failed to build diagnostics report:"
 msgstr ""
 
@@ -189,9 +186,6 @@ msgid "Failed to collect daemon logs:"
 msgstr ""
 
 msgid "Failed to export support bundle:"
-msgstr ""
-
-msgid "Failed to read keyring token"
 msgstr ""
 
 msgid "Failed to submit verification code:"
@@ -374,12 +368,6 @@ msgstr ""
 msgid "Saved token found"
 msgstr ""
 
-msgid "Saved token found in keyring"
-msgstr ""
-
-msgid "Saved token found in portal storage"
-msgstr ""
-
 msgid "Saved support bundle to:"
 msgstr ""
 
@@ -473,12 +461,6 @@ msgstr ""
 msgid "Token is missing"
 msgstr ""
 
-msgid "Token is missing in keyring"
-msgstr ""
-
-msgid "Token is missing in portal storage"
-msgstr ""
-
 msgid "Token removed"
 msgstr ""
 
@@ -494,9 +476,6 @@ msgstr ""
 msgid "Use Guided Install by default to follow safe host setup steps without elevated automatic actions."
 msgstr ""
 
-msgid "Use Show diagnostics when reporting issues so service and integration state is captured in one snapshot."
-msgstr ""
-
 msgid "Use Start when setting up for the first time, Restart after config changes, and Stop only for troubleshooting."
 msgstr ""
 
@@ -507,9 +486,6 @@ msgid "Welcome"
 msgstr ""
 
 msgid "Worker loop (ms)"
-msgstr ""
-
-msgid "YADISK_TOKEN environment variable is set"
 msgstr ""
 
 msgid "Yes"
@@ -615,4 +591,31 @@ msgid "Changes in the folder are noticed with a delay: the system limit for watc
 msgstr ""
 
 msgid "Some files cannot be stored in the folder. The service log tells which."
+msgstr ""
+
+msgid "Downloaded temporarily"
+msgstr ""
+
+msgid "Make Available Offline"
+msgstr ""
+
+msgid "Could not complete: {action}"
+msgstr ""
+
+msgid "and {count} more"
+msgstr ""
+
+msgid "there are changes that are not uploaded yet"
+msgstr ""
+
+msgid "the file is not known to the sync service yet"
+msgstr ""
+
+msgid "the sync service is not running"
+msgstr ""
+
+msgid "the sync service reported an error"
+msgstr ""
+
+msgid "Start the sync service to see the account."
 msgstr ""

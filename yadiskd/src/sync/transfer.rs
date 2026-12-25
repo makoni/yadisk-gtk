@@ -18,8 +18,8 @@ use url::Url;
 
 #[derive(Debug, Error)]
 pub enum TransferError {
-    #[error("request failed: {0}")]
-    Request(#[from] reqwest::Error),
+    #[error("request failed: {}", yadisk_core::describe_request_error(.0))]
+    Request(reqwest::Error),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("invalid url: {0}")]
@@ -35,6 +35,13 @@ pub enum TransferError {
         expected_md5: String,
         actual_md5: String,
     },
+}
+
+impl From<reqwest::Error> for TransferError {
+    /// Whoever knows the address of a transfer can read or replace the file.
+    fn from(err: reqwest::Error) -> Self {
+        Self::Request(err.without_url())
+    }
 }
 
 #[derive(Clone)]
@@ -297,6 +304,31 @@ mod tests {
             .unwrap();
 
         assert_eq!(std::fs::read(target).unwrap(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn errors_do_not_contain_the_signed_link() {
+        let server = MockServer::start().await;
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("a");
+        std::fs::write(&file, b"a").unwrap();
+        let client = TransferClient::new();
+        // Nobody listens on the second address.
+        for base in [server.uri(), "http://127.0.0.1:1".to_string()] {
+            let link = format!("{base}/secret-path?token=secret");
+            for err in [
+                client.download_to_path(&link, &file).await.unwrap_err(),
+                client.upload_from_path(&link, &file).await.unwrap_err(),
+            ] {
+                let text = format!("{err} {err:?}");
+                assert!(!text.contains("secret"), "{text}");
+            }
+        }
+        let err = client
+            .download_to_path("http://127.0.0.1:1/a", &file)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("refused"), "{err}");
     }
 
     #[tokio::test]

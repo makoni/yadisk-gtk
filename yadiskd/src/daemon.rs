@@ -698,6 +698,10 @@ impl DaemonRuntime {
                     resolve_effective_language(load_ui_preferences().language_preference);
                 let language_changed =
                     known_tray_language.as_deref() != Some(tray_language.as_str());
+                // See the eviction task.
+                if engine_for_signals.set_evicts_cache(is_fuse_mounted(&folder_signal.sync_root)) {
+                    watch.repeat();
+                }
                 let index_changed = watch.needs_pass(engine_for_signals.index_changes());
                 let mut readable = true;
                 if index_changed {

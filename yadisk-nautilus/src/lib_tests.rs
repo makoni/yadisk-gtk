@@ -20,7 +20,16 @@ fn maps_state_to_emblem_and_actions() {
             vec![RemoveOfflineCopy],
         ),
         (SyncUiState::Syncing, "update-symbolic", vec![]),
-        (SyncUiState::Error, "dialog-error-symbolic", vec![RetrySync]),
+        (
+            SyncUiState::Temporary,
+            "cloud-outline-thin-symbolic",
+            vec![DownloadNow, RemoveOfflineCopy],
+        ),
+        (
+            SyncUiState::Error,
+            "dialog-error-symbolic",
+            vec![DownloadNow, RetrySync, RemoveOfflineCopy],
+        ),
     ] {
         assert_eq!(emblem_for_state(state), emblem);
         assert_eq!(visible_actions_for_state(state), actions);
@@ -47,15 +56,38 @@ fn menu_actions_apply_only_to_files_in_a_suitable_state() {
     assert_eq!(
         menu_for_selection(&selection),
         [
-            (NautilusAction::DownloadNow, vec![path("/d/partial")]),
+            (
+                NautilusAction::DownloadNow,
+                vec![path("/d/failed"), path("/d/partial")]
+            ),
             (NautilusAction::RetrySync, vec![path("/d/failed")]),
             (
                 NautilusAction::RemoveOfflineCopy,
-                vec![path("/d/cached"), path("/d/partial")]
+                vec![path("/d/cached"), path("/d/failed"), path("/d/partial")]
             ),
         ]
     );
     assert!(menu_for_selection(&selection[4..]).is_empty());
+}
+
+#[test]
+fn failures_are_explained_for_the_first_files() {
+    let failed = |path: &str, text: &str| {
+        let err = zbus::fdo::Error::Failed(text.to_string());
+        (path.to_string(), ExtensionError::Fdo(err))
+    };
+    assert_eq!(failure_text(&[]), None);
+    let mut failures = vec![failed("/D/<a>", &format!("{DBUS_ERROR_BUSY}: x"))];
+    let text = failure_text(&failures).unwrap();
+    assert!(text.starts_with("&lt;a>: "), "{text}");
+    assert_eq!(
+        describe_error(&failures[0].1),
+        tr("there are changes that are not uploaded yet")
+    );
+    for name in ["/b", "/c", "/d", "/e"] {
+        failures.push(failed(name, "x"));
+    }
+    assert_eq!(failure_text(&failures).unwrap().lines().count(), 4);
 }
 
 #[test]

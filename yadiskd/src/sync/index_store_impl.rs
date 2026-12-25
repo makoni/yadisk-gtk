@@ -232,7 +232,7 @@ impl IndexStore {
         let rows = sqlx::query(
             "SELECT i.id, i.path, i.parent_path, i.name, i.item_type, i.size, i.modified, i.hash,
                     i.resource_id, i.last_synced_hash, i.last_synced_modified,
-                    s.state, s.dirty,
+                    s.state, s.dirty, s.pinned,
                     l.item_id AS local_id, l.size AS local_size, l.modified_ns, l.inode,
                     l.created_ns, l.hash AS local_hash
              FROM items i
@@ -258,7 +258,7 @@ impl IndexStore {
         let rows = sqlx::query(
             "SELECT i.id, i.path, i.parent_path, i.name, i.item_type, i.size, i.modified, i.hash,
                     i.resource_id, i.last_synced_hash, i.last_synced_modified,
-                    s.state, s.dirty,
+                    s.state, s.dirty, s.pinned,
                     l.item_id AS local_id, l.size AS local_size, l.modified_ns, l.inode,
                     l.created_ns, l.hash AS local_hash
              FROM items i
@@ -297,7 +297,7 @@ impl IndexStore {
         let row = sqlx::query(
             "SELECT i.id, i.path, i.parent_path, i.name, i.item_type, i.size, i.modified, i.hash,
                     i.resource_id, i.last_synced_hash, i.last_synced_modified,
-                    s.state, s.dirty,
+                    s.state, s.dirty, s.pinned,
                     l.item_id AS local_id, l.size AS local_size, l.modified_ns, l.inode,
                     l.created_ns, l.hash AS local_hash
              FROM items i
@@ -1081,6 +1081,7 @@ fn tree_entry_from_row(row: &SqliteRow) -> Result<TreeEntry, IndexError> {
         },
         state: state.as_deref().map(FileState::parse).transpose()?,
         dirty: row.try_get::<Option<i64>, _>("dirty")?.unwrap_or(0) != 0,
+        pinned: row.try_get::<Option<i64>, _>("pinned")?.unwrap_or(0) != 0,
         local: if has_local {
             Some(LocalFile {
                 size: row.try_get("local_size")?,

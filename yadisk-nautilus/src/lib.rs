@@ -3,8 +3,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use thiserror::Error;
-use yadisk_integrations::i18n::{sync_with_saved_language, tr};
-use yadisk_integrations::ids::{DBUS_INTERFACE_SYNC, DBUS_NAME_SYNC, DBUS_OBJECT_PATH_SYNC};
+use yadisk_integrations::i18n::{product_name, sync_with_saved_language, tr};
+use yadisk_integrations::ids::{
+    APP_ID_GTK, DBUS_ERROR_BUSY, DBUS_ERROR_NOT_FOUND, DBUS_INTERFACE_SYNC, DBUS_NAME_SYNC,
+    DBUS_OBJECT_PATH_SYNC,
+};
 use zbus::blocking::{Connection, connection::Builder as ConnectionBuilder, fdo::DBusProxy};
 use zbus::blocking::{MessageIterator, Proxy};
 use zbus::{MatchRule, Message, message::Type as MessageType};
@@ -17,6 +20,8 @@ pub enum SyncUiState {
     CloudOnly,
     Cached,
     Partial,
+    /// Downloaded because it was opened, and may be removed again.
+    Temporary,
     Syncing,
     Error,
 }
@@ -28,6 +33,7 @@ impl SyncUiState {
             "cloud_only" => Some(Self::CloudOnly),
             "cached" => Some(Self::Cached),
             "partial" => Some(Self::Partial),
+            "temporary" => Some(Self::Temporary),
             "syncing" => Some(Self::Syncing),
             "error" => Some(Self::Error),
             _ => None,
@@ -39,6 +45,7 @@ impl SyncUiState {
             Self::CloudOnly => "cloud_only",
             Self::Cached => "cached",
             Self::Partial => "partial",
+            Self::Temporary => "temporary",
             Self::Syncing => "syncing",
             Self::Error => "error",
         }
@@ -50,6 +57,7 @@ impl SyncUiState {
             Self::CloudOnly => tr("Only in cloud"),
             Self::Cached => tr("Available offline"),
             Self::Partial => tr("Partially available offline"),
+            Self::Temporary => tr("Downloaded temporarily"),
             Self::Syncing => tr("Syncing"),
             Self::Error => tr("Sync error"),
         }
@@ -76,7 +84,7 @@ impl NautilusAction {
         sync_with_saved_language();
         match self {
             Self::RemoveOfflineCopy => tr("Remove Offline Copy"),
-            Self::DownloadNow => tr("Download"),
+            Self::DownloadNow => tr("Make Available Offline"),
             Self::RetrySync => tr("Retry Sync"),
         }
     }
@@ -86,7 +94,7 @@ pub fn emblem_for_state(state: SyncUiState) -> &'static str {
     match state {
         SyncUiState::CloudOnly => "cloud-outline-thin-symbolic",
         SyncUiState::Cached => "check-round-outline-symbolic",
-        SyncUiState::Partial => "cloud-outline-thin-symbolic",
+        SyncUiState::Partial | SyncUiState::Temporary => "cloud-outline-thin-symbolic",
         SyncUiState::Syncing => "update-symbolic",
         SyncUiState::Error => "dialog-error-symbolic",
     }
@@ -95,7 +103,7 @@ pub fn emblem_for_state(state: SyncUiState) -> &'static str {
 pub fn visible_actions_for_state(state: SyncUiState) -> Vec<NautilusAction> {
     match state {
         SyncUiState::CloudOnly => vec![NautilusAction::DownloadNow],
-        SyncUiState::Partial => {
+        SyncUiState::Partial | SyncUiState::Temporary => {
             vec![
                 NautilusAction::DownloadNow,
                 NautilusAction::RemoveOfflineCopy,
@@ -103,7 +111,12 @@ pub fn visible_actions_for_state(state: SyncUiState) -> Vec<NautilusAction> {
         }
         SyncUiState::Cached => vec![NautilusAction::RemoveOfflineCopy],
         SyncUiState::Syncing => Vec::new(),
-        SyncUiState::Error => vec![NautilusAction::RetrySync],
+        // The other files of a folder may be fine.
+        SyncUiState::Error => vec![
+            NautilusAction::DownloadNow,
+            NautilusAction::RetrySync,
+            NautilusAction::RemoveOfflineCopy,
+        ],
     }
 }
 
@@ -234,6 +247,71 @@ impl SyncDbusClient {
         };
         self.proxy()?.call_method(method, &(remote_path))?;
         Ok(())
+    }
+
+    /// Files has no place for errors of an extension.
+    pub fn show_failure(
+        &self,
+        action: NautilusAction,
+        failures: &[(String, ExtensionError)],
+    ) -> Result<(), ExtensionError> {
+        let Some(body) = failure_text(failures) else {
+            return Ok(());
+        };
+        let title = tr("Could not complete: {action}").replace("{action}", &action.label());
+        self.connection.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                product_name(),
+                0u32,
+                APP_ID_GTK,
+                title,
+                body,
+                Vec::<&str>::new(),
+                HashMap::<&str, zbus::zvariant::Value>::new(),
+                -1i32,
+            ),
+        )?;
+        Ok(())
+    }
+}
+
+/// Names the first files and why the action did not work for them.
+fn failure_text(failures: &[(String, ExtensionError)]) -> Option<String> {
+    const SHOWN: usize = 3;
+    if failures.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<_> = failures
+        .iter()
+        .take(SHOWN)
+        .map(|(path, err)| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            // The notification server may understand markup.
+            let name = name.replace('&', "&amp;").replace('<', "&lt;");
+            format!("{name}: {}", describe_error(err))
+        })
+        .collect();
+    if failures.len() > SHOWN {
+        lines
+            .push(tr("and {count} more").replace("{count}", &(failures.len() - SHOWN).to_string()));
+    }
+    Some(lines.join("\n"))
+}
+
+fn describe_error(err: &ExtensionError) -> String {
+    let text = err.to_string();
+    if text.contains(DBUS_ERROR_BUSY) {
+        tr("there are changes that are not uploaded yet")
+    } else if text.contains(DBUS_ERROR_NOT_FOUND) {
+        tr("the file is not known to the sync service yet")
+    } else if text.contains("ServiceUnknown") || text.contains("NameHasNoOwner") {
+        tr("the sync service is not running")
+    } else {
+        tr("the sync service reported an error")
     }
 }
 

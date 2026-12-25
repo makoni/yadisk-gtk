@@ -7,8 +7,8 @@ const DEFAULT_BASE_URL: &str = "https://cloud-api.yandex.net";
 
 #[derive(Debug, Error)]
 pub enum YadiskError {
-    #[error("request failed: {0}")]
-    Request(#[from] reqwest::Error),
+    #[error("request failed: {}", describe_request_error(.0))]
+    Request(reqwest::Error),
     #[error("invalid url: {0}")]
     Url(#[from] url::ParseError),
     #[error("api returned {status}: {body}")]
@@ -21,6 +21,28 @@ pub enum YadiskError {
     UnstableListing,
     #[error("api response missing embedded items")]
     MissingEmbedded,
+}
+
+impl From<reqwest::Error> for YadiskError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Request(err.without_url())
+    }
+}
+
+/// `reqwest::Error` prints the address, which may be a signed link, but not the
+/// reason.
+pub fn describe_request_error(err: &reqwest::Error) -> String {
+    let mut text = match err.url() {
+        // The address is removed by whoever wraps the error.
+        Some(_) => "request error".to_string(),
+        None => err.to_string(),
+    };
+    let mut source = std::error::Error::source(err);
+    while let Some(err) = source {
+        text = format!("{text}: {err}");
+        source = err.source();
+    }
+    text
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

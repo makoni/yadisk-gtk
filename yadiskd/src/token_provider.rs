@@ -7,6 +7,10 @@ use yadisk_core::{OAuthClient, OAuthError};
 use crate::storage::{OAuthState, StorageError, TokenStore};
 
 const SAVE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+/// The refresh token expires together with the access token. Yandex advises to
+/// renew both every three months, long before that.
+const RENEW_AFTER_SECS: i64 = 30 * 24 * 3600;
+const RENEW_RETRY_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Debug, Error)]
 pub enum TokenProviderError {
@@ -49,6 +53,8 @@ pub struct TokenProvider {
     store: Option<Arc<dyn TokenStore>>,
     /// Set while the current token is not in the store: when to try again.
     save_at: Option<Instant>,
+    /// Not to be renewed early before this moment.
+    renew_at: Option<Instant>,
 }
 
 impl TokenProvider {
@@ -59,6 +65,7 @@ impl TokenProvider {
             refresh_skew_secs: 60,
             store: None,
             save_at: None,
+            renew_at: None,
         }
     }
 
@@ -70,6 +77,12 @@ impl TokenProvider {
             self.refresh().await?;
         } else if self.save_at.is_some_and(|at| at <= Instant::now()) {
             self.save_refreshed().await;
+        } else if self.should_renew() {
+            self.renew_at = Some(Instant::now() + RENEW_RETRY_INTERVAL);
+            // The current token still works.
+            if let Err(err) = self.refresh().await {
+                eprintln!("[yadiskd] warning: failed to renew the token early: {err}");
+            }
         }
         Ok(self.state.access_token.clone())
     }
@@ -99,6 +112,7 @@ impl TokenProvider {
         self.state = state;
         self.store = store;
         self.save_at = None;
+        self.renew_at = None;
     }
 
     /// Saves a new token and uses it from now on.
@@ -135,6 +149,17 @@ impl TokenProvider {
             return false;
         };
         expires_at <= now_unix().saturating_add(self.refresh_skew_secs)
+    }
+
+    fn should_renew(&self) -> bool {
+        let is_old = self
+            .state
+            .obtained_at
+            .is_none_or(|at| at.saturating_add(RENEW_AFTER_SECS) <= now_unix());
+        is_old
+            && self.state.refresh_token.is_some()
+            && self.oauth_client.is_some()
+            && self.renew_at.is_none_or(|at| at <= Instant::now())
     }
 
     async fn refresh(&mut self) -> Result<(), TokenProviderError> {
@@ -198,6 +223,7 @@ mod tests {
                 expires_at: Some(i64::MAX),
                 scope: Some("disk:read".into()),
                 token_type: Some("bearer".into()),
+                obtained_at: Some(i64::MAX),
             },
             None,
         );
@@ -234,6 +260,7 @@ mod tests {
                 expires_at: Some(0),
                 scope: Some("disk:read".into()),
                 token_type: Some("bearer".into()),
+                obtained_at: Some(i64::MAX),
             },
             Some(oauth_client),
         );
@@ -255,6 +282,7 @@ mod tests {
                 expires_at: Some(0),
                 scope: None,
                 token_type: Some("bearer".into()),
+                obtained_at: Some(i64::MAX),
             },
             None,
         );
@@ -275,6 +303,7 @@ mod tests {
                 expires_at: Some(0),
                 scope: None,
                 token_type: Some("bearer".into()),
+                obtained_at: Some(i64::MAX),
             },
             None,
         );
@@ -353,6 +382,36 @@ mod tests {
         provider.valid_access_token().await.unwrap();
         assert_eq!(store.saved.lock().unwrap().len(), 1);
         assert!(provider.save_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn old_token_is_renewed_long_before_it_expires() {
+        let server = MockServer::start().await;
+        let store = Arc::new(MemoryStore::default());
+        let mut provider = provider_with_store(&server, &store).await;
+        provider.state.expires_at = Some(i64::MAX);
+        provider.state.obtained_at = Some(now_unix() - RENEW_AFTER_SECS + 1000);
+        assert_eq!(provider.valid_access_token().await.unwrap(), "old-token");
+        provider.state.obtained_at = Some(now_unix() - RENEW_AFTER_SECS);
+        assert_eq!(provider.valid_access_token().await.unwrap(), "new-token");
+        assert_eq!(store.saved.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn token_stays_in_use_if_it_cannot_be_renewed_early() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = OAuthClient::with_base_url(&server.uri(), "client-id", "secret").unwrap();
+        let mut state = OAuthState::from_access_token("old-token");
+        state.refresh_token = Some("refresh-1".into());
+        let mut provider = TokenProvider::new(state, Some(client));
+        for _ in 0..3 {
+            assert_eq!(provider.valid_access_token().await.unwrap(), "old-token");
+        }
     }
 
     #[tokio::test]

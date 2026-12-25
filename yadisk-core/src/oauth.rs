@@ -7,12 +7,18 @@ const DEFAULT_BASE_URL: &str = "https://oauth.yandex.ru";
 
 #[derive(Debug, Error)]
 pub enum OAuthError {
-    #[error("request failed: {0}")]
-    Request(#[from] reqwest::Error),
+    #[error("request failed: {}", crate::client::describe_request_error(.0))]
+    Request(reqwest::Error),
     #[error("invalid base url: {0}")]
     Url(#[from] url::ParseError),
     #[error("api returned {status}: {body}")]
     Api { status: StatusCode, body: String },
+}
+
+impl From<reqwest::Error> for OAuthError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Request(err.without_url())
+    }
 }
 
 #[derive(Clone)]

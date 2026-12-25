@@ -33,6 +33,7 @@
                 expires_at: Some(i64::MAX),
                 scope: Some("disk:read".into()),
                 token_type: Some("bearer".into()),
+                obtained_at: Some(i64::MAX),
             },
             Some(oauth_client),
         )));
