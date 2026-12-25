@@ -911,9 +911,15 @@ async fn prune_removed_materialized_paths_removes_stale_paths_only() {
     ]);
     let current = std::collections::HashSet::from([sync_dir.path().to_path_buf(), keep.clone()]);
 
-    prune_removed_materialized_paths(&previous, &current, sync_dir.path(), cache_dir.path(), "/")
-        .await
-        .unwrap();
+    let failed = prune_removed_materialized_paths(
+        &previous,
+        &current,
+        sync_dir.path(),
+        cache_dir.path(),
+        "/",
+    )
+    .await;
+    assert!(failed.is_empty());
 
     assert!(tokio::fs::metadata(&stale).await.is_err());
     assert!(tokio::fs::metadata(&docs).await.is_err());

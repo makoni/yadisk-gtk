@@ -17,6 +17,12 @@ pub struct SyncFolder {
     /// Whether the folder matches the index apart from reported changes.
     in_sync: AtomicBool,
     events_enabled: AtomicBool,
+    /// Events that are received but not handled yet.
+    events_waiting: std::sync::atomic::AtomicUsize,
+    /// Local changes are only found by scans.
+    is_unwatched: AtomicBool,
+    /// Some files of the cloud cannot be put into the folder.
+    is_incomplete: AtomicBool,
     mount_seen: std::sync::Mutex<std::time::Instant>,
     /// Grows when another folder takes the place of the watched one.
     generation: AtomicU64,
@@ -38,6 +44,9 @@ impl SyncFolder {
             access: tokio::sync::RwLock::new(()),
             in_sync: AtomicBool::new(false),
             events_enabled: AtomicBool::new(false),
+            events_waiting: std::sync::atomic::AtomicUsize::new(0),
+            is_unwatched: AtomicBool::new(false),
+            is_incomplete: AtomicBool::new(false),
             mount_seen: std::sync::Mutex::new(std::time::Instant::now()),
             generation: AtomicU64::new(0),
         }
@@ -64,6 +73,12 @@ impl SyncFolder {
     /// Makes the next pass start with a full scan.
     fn reset(&self) {
         self.events_enabled.store(false, Ordering::SeqCst);
+        self.in_sync.store(false, Ordering::SeqCst);
+    }
+
+    /// Makes the next pass start with a full scan, which also finds deleted and
+    /// renamed files. Events still count.
+    fn rescan(&self) {
         self.in_sync.store(false, Ordering::SeqCst);
     }
 

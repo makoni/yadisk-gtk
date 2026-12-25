@@ -241,6 +241,31 @@ fn read_bool_env(name: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+/// Files and folders that can be synchronized. Links, pipes and the like are left
+/// alone: what is behind them is not a part of the folder, or cannot be read.
+async fn local_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    tokio::fs::symlink_metadata(path)
+        .await
+        .ok()
+        .filter(|meta| meta.is_file() || meta.is_dir())
+}
+
+/// Whether the path was removed to make place for what is in the cloud now.
+async fn is_replaced_by_daemon(engine: &SyncEngine, sync_root: &Path, path: &str) -> bool {
+    let Ok(Some(entry)) = engine.tree_entry(path).await else {
+        return false;
+    };
+    let (Some(record), Ok(local)) = (entry.local, sync_path_for(sync_root, path)) else {
+        return false;
+    };
+    let current = local_metadata(&local).await;
+    record == being_replaced()
+        || current.is_some_and(|meta| {
+            let meta = local_file_record(&meta, None);
+            meta.inode == record.inode && meta.created_ns == record.created_ns
+        })
+}
+
 async fn handle_local_event(
     engine: &SyncEngine,
     sync_root: &Path,
@@ -249,9 +274,26 @@ async fn handle_local_event(
     seen_uploads: &mut HashMap<String, (u64, u128)>,
     event: LocalEvent,
 ) {
-    let event = normalize_local_event_for_remote_root(event, remote_root);
+    let mut event = normalize_local_event_for_remote_root(event, remote_root);
     if should_ignore_local_event(&event) {
         return;
+    }
+    if let LocalEvent::Move { from, to } = &event
+        && matches!(engine.tree_entry(from).await, Ok(None))
+    {
+        // A scan has found the change already, or the file is still unknown.
+        // Then only what is there now matters.
+        seen_uploads.remove(from);
+        let Ok(local) = sync_path_for(sync_root, to) else {
+            return;
+        };
+        event = match local_metadata(&local).await {
+            Some(meta) if meta.is_file() => LocalEvent::Upload { path: to.clone() },
+            Some(_) if matches!(engine.tree_entry(to).await, Ok(None)) => {
+                LocalEvent::Mkdir { path: to.clone() }
+            }
+            _ => return,
+        };
     }
     match &event {
         LocalEvent::Upload { path } => {
@@ -269,6 +311,9 @@ async fn handle_local_event(
             if engine.state_for_path(path).await.ok().flatten().is_none() {
                 return;
             }
+            if is_replaced_by_daemon(engine, sync_root, path).await {
+                return;
+            }
             seen_uploads.remove(path);
         }
         LocalEvent::Move { from, to } => {
@@ -276,6 +321,7 @@ async fn handle_local_event(
                 seen_uploads.insert(to.clone(), fp);
             }
         }
+        LocalEvent::Rescan => return,
         LocalEvent::Mkdir { path } => {
             // The daemon itself creates local folders for remote ones.
             if engine.is_known_remote_dir(path).await.unwrap_or(false) {
@@ -324,10 +370,7 @@ async fn mirror_local_event_to_cache(
     match event {
         LocalEvent::Upload { path } => {
             let source = sync_path_for(sync_root, path)?;
-            let Ok(meta) = tokio::fs::metadata(&source).await else {
-                return Ok(());
-            };
-            if meta.is_dir() {
+            if !local_metadata(&source).await.is_some_and(|meta| meta.is_file()) {
                 return Ok(());
             }
             let target = crate::sync::paths::cache_path_for(cache_root, path)?;
@@ -364,7 +407,7 @@ async fn mirror_local_event_to_cache(
                 }
             }
             let local_target = sync_path_for(sync_root, to)?;
-            if let Ok(meta) = tokio::fs::metadata(&local_target).await {
+            if let Some(meta) = local_metadata(&local_target).await {
                 if meta.is_dir() {
                     tokio::fs::create_dir_all(&to_cache).await?;
                 } else {
@@ -375,6 +418,7 @@ async fn mirror_local_event_to_cache(
                 }
             }
         }
+        LocalEvent::Rescan => {}
     }
     Ok(())
 }
@@ -388,8 +432,8 @@ async fn should_skip_local_upload_event(
     let Ok(local_path) = sync_path_for(sync_root, path) else {
         return false;
     };
-    let Ok(meta) = tokio::fs::metadata(&local_path).await else {
-        return false;
+    let Some(meta) = local_metadata(&local_path).await else {
+        return true;
     };
     let Ok(Some(state)) = engine.state_for_path(path).await else {
         return false;
@@ -441,7 +485,7 @@ async fn file_md5_hex(path: &Path) -> anyhow::Result<String> {
 
 async fn upload_fingerprint(sync_root: &Path, path: &str) -> Option<(u64, u128)> {
     let local_path = sync_path_for(sync_root, path).ok()?;
-    let meta = tokio::fs::metadata(local_path).await.ok()?;
+    let meta = local_metadata(&local_path).await?;
     if meta.is_dir() {
         return None;
     }
@@ -508,6 +552,7 @@ fn normalize_local_event_for_remote_root(event: LocalEvent, remote_root: &str) -
             from: normalize_path(from, remote_root),
             to: normalize_path(to, remote_root),
         },
+        LocalEvent::Rescan => LocalEvent::Rescan,
     }
 }
 
@@ -533,6 +578,7 @@ fn should_ignore_local_event(event: &LocalEvent) -> bool {
         LocalEvent::Move { from, to } => {
             is_ignored_temporary_path(from) || is_ignored_temporary_path(to)
         }
+        LocalEvent::Rescan => false,
     }
 }
 
@@ -655,13 +701,15 @@ async fn move_materialized_path_to_trash(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Moves local files deleted in the cloud to the trash. Returns those that could
+/// not be moved.
 async fn prune_removed_materialized_paths(
     previous: &HashSet<PathBuf>,
     current: &HashSet<PathBuf>,
     sync_root: &Path,
     cache_root: &Path,
     remote_root: &str,
-) -> anyhow::Result<()> {
+) -> HashSet<PathBuf> {
     let mut stale: Vec<PathBuf> = previous
         .iter()
         .filter(|path| !current.contains(*path) && path.as_path() != sync_root)
@@ -669,40 +717,51 @@ async fn prune_removed_materialized_paths(
         .collect();
     stale.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
 
+    let mut failed = HashSet::new();
     for path in stale {
-        if !path.starts_with(sync_root) {
+        let Ok(relative) = path.strip_prefix(sync_root) else {
+            continue;
+        };
+        if local_metadata(&path).await.is_some()
+            && let Err(err) = move_materialized_path_to_trash(&path).await
+        {
+            eprintln!(
+                "[yadiskd] cannot move {} to the trash: {err:#}",
+                path.display()
+            );
+            failed.insert(path);
             continue;
         }
-        match tokio::fs::symlink_metadata(&path).await {
-            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
-                move_materialized_path_to_trash(&path).await?;
-            }
-            Ok(meta) if meta.is_dir() => {
-                move_materialized_path_to_trash(&path).await?;
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+        let remote_path = remote_path_for(relative, remote_root);
+        if let Ok(cached) = crate::sync::paths::cache_path_for(cache_root, &remote_path) {
+            // Whichever it is.
+            let _ = tokio::fs::remove_file(&cached).await;
+            let _ = tokio::fs::remove_dir_all(&cached).await;
         }
+    }
+    failed
+}
 
-        if let Ok(relative) = path.strip_prefix(sync_root) {
-            let remote_path = remote_path_for(relative, remote_root);
-            let cache_path = crate::sync::paths::cache_path_for(cache_root, &remote_path)?;
-            match tokio::fs::symlink_metadata(&cache_path).await {
-                Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
-                    let _ = tokio::fs::remove_file(&cache_path).await;
-                }
-                Ok(meta) if meta.is_dir() => {
-                    let _ = tokio::fs::remove_dir_all(&cache_path).await;
-                }
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
+/// Removes copies left unfinished by a crash. Nothing may be copying yet.
+fn remove_unfinished_copies(root: &Path) {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file()
+                && name
+                    .to_string_lossy()
+                    .starts_with(crate::sync::paths::PARTIAL_COPY_PREFIX)
+            {
+                let _ = std::fs::remove_file(entry.path());
             }
         }
     }
-
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

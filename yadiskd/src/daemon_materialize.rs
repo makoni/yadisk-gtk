@@ -14,6 +14,12 @@ struct MaterializeHistory {
     materialized: HashSet<PathBuf>,
     missing: HashSet<PathBuf>,
     stale: HashSet<PathBuf>,
+    /// Files deleted in the cloud that could not be moved to the trash.
+    untrashed: HashSet<PathBuf>,
+    /// Paths that could not be brought in line with the index by the last pass.
+    failed: HashSet<PathBuf>,
+    /// Paths that are a file here and a folder in the cloud, or the other way.
+    replaced: HashSet<PathBuf>,
     /// Local paths without an index entry found by the last scan.
     untracked: HashSet<String>,
     passes_since_scan: u32,
@@ -22,7 +28,18 @@ struct MaterializeHistory {
 impl MaterializeHistory {
     /// Whether nothing waits for a second look.
     fn is_settled(&self) -> bool {
-        self.missing.is_empty() && self.stale.is_empty() && self.untracked.is_empty()
+        self.missing.is_empty()
+            && self.stale.is_empty()
+            && self.untracked.is_empty()
+            && self.replaced.is_empty()
+    }
+
+    /// Whether a file without an index entry was put there by the daemon and
+    /// deleted in the cloud since then.
+    fn awaits_removal(&self, local: &Path) -> bool {
+        self.materialized.contains(local)
+            || self.stale.contains(local)
+            || self.untrashed.contains(local)
     }
 
     /// Counts a pass that is not needed. Returns whether it is time for the
@@ -49,6 +66,9 @@ impl MaterializeHistory {
     fn finish_pass(&mut self, current: HashSet<PathBuf>) -> HashSet<PathBuf> {
         let newly_stale = self.materialized.difference(&current).cloned().collect();
         let mut removable = std::mem::replace(&mut self.stale, newly_stale);
+        if self.passes_since_scan == 0 {
+            removable.extend(std::mem::take(&mut self.untrashed));
+        }
         removable.retain(|path| !current.contains(path));
         self.materialized = current;
         removable
@@ -69,6 +89,17 @@ fn local_file_record(meta: &std::fs::Metadata, hash: Option<String>) -> LocalFil
         inode: meta.ino() as i64,
         created_ns: unix_nanos(meta.created()),
         hash,
+    }
+}
+
+/// Recorded while the daemon replaces a file by a folder or the other way.
+fn being_replaced() -> LocalFile {
+    LocalFile {
+        size: -1,
+        modified_ns: 0,
+        inode: 0,
+        created_ns: 0,
+        hash: None,
     }
 }
 
@@ -126,12 +157,9 @@ async fn ingest_local_edit(
     // A running transfer must not read or replace the cache file meanwhile.
     let _paused = engine.quiesce_paths(&[path]).await;
     let source = sync_path_for(sync_root, path)?;
-    let Ok(meta) = tokio::fs::metadata(&source).await else {
+    let Some(meta) = local_metadata(&source).await.filter(|meta| meta.is_file()) else {
         return Ok(());
     };
-    if meta.is_dir() {
-        return Ok(());
-    }
     let cached = crate::sync::paths::cache_path_for(cache_root, path)?;
     if let Some(parent) = cached.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -156,50 +184,136 @@ async fn materialize_sync_tree(
     history: &mut MaterializeHistory,
 ) -> anyhow::Result<usize> {
     let missing_before = history.begin_pass();
+    let failed_before = std::mem::take(&mut history.failed);
+    let replaced_before = std::mem::take(&mut history.replaced);
     let entries = engine.list_tree(remote_root).await?;
     let total = entries.len();
-    let mut touched_dirs = HashSet::new();
-    touched_dirs.insert(sync_root.to_path_buf());
+    tokio::fs::create_dir_all(sync_root).await?;
+    // Folders that are not there, so nothing can be put into them.
+    let mut closed_dirs = HashSet::new();
 
     for entry in entries {
         let local_path = sync_path_for(sync_root, &entry.item.path)?;
-        let exists = tokio::fs::try_exists(&local_path).await?;
-        if !exists {
-            // A missing path in this state is being deleted, downloaded for the
-            // first time or uploaded and removed right away.
-            if history.just_disappeared(&local_path, &missing_before)
-                || matches!(entry.state, Some(FileState::Syncing))
-            {
-                continue;
+        let is_dir = entry.item.item_type == ItemType::Dir;
+        if local_path
+            .parent()
+            .is_some_and(|parent| closed_dirs.contains(parent))
+        {
+            if is_dir {
+                closed_dirs.insert(local_path);
             }
-        }
-        if entry.item.item_type == ItemType::Dir {
-            tokio::fs::create_dir_all(&local_path).await?;
-            let record = local_file_record(&tokio::fs::metadata(&local_path).await?, None);
-            let is_recorded = entry.local.as_ref().is_some_and(|recorded| {
-                recorded.inode == record.inode && recorded.created_ns == record.created_ns
-            });
-            if !is_recorded {
-                engine.set_local_file(&entry.item.path, &record).await?;
-            }
-            touched_dirs.insert(local_path);
             continue;
         }
-
-        if let Some(parent) = local_path.parent()
-            && !touched_dirs.contains(parent)
-        {
-            tokio::fs::create_dir_all(parent).await?;
-            touched_dirs.insert(parent.to_path_buf());
-        }
-        if exists {
-            Box::pin(update_local_file(engine, sync_root, cache_root, &local_path, entry)).await?;
-        } else {
-            Box::pin(create_local_file(engine, cache_root, &local_path, entry)).await?;
+        let result = Box::pin(materialize_entry(
+            engine,
+            (sync_root, cache_root),
+            &local_path,
+            entry,
+            (&missing_before, &replaced_before),
+            history,
+        ))
+        .await;
+        match result {
+            Ok(true) => {}
+            Ok(false) if is_dir => {
+                closed_dirs.insert(local_path);
+            }
+            Ok(false) => {}
+            // One bad path must not keep the others from appearing.
+            Err(err) => {
+                if tokio::fs::metadata(sync_root).await.is_err() {
+                    return Err(err);
+                }
+                if !failed_before.contains(&local_path) {
+                    eprintln!(
+                        "[yadiskd] cannot update {}: {err:#}",
+                        local_path.display()
+                    );
+                }
+                if is_dir {
+                    closed_dirs.insert(local_path.clone());
+                }
+                history.failed.insert(local_path);
+            }
         }
     }
 
     Ok(total)
+}
+
+/// Returns whether the path is there now, or for a file, was taken care of.
+async fn materialize_entry(
+    engine: &SyncEngine,
+    (sync_root, cache_root): (&Path, &Path),
+    local_path: &Path,
+    entry: TreeEntry,
+    (missing_before, replaced_before): (&HashSet<PathBuf>, &HashSet<PathBuf>),
+    history: &mut MaterializeHistory,
+) -> anyhow::Result<bool> {
+    let is_dir = entry.item.item_type == ItemType::Dir;
+    let current = match tokio::fs::symlink_metadata(local_path).await {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    if let Some(meta) = &current
+        && local_path != sync_root
+        && meta.is_dir() != is_dir
+    {
+        if !meta.is_dir() && !meta.is_file() {
+            // A link or a pipe the user put in place of it.
+            return Ok(false);
+        }
+        // Replaced in the cloud. Or here a moment ago, then an event will tell.
+        if !replaced_before.contains(local_path) {
+            history.replaced.insert(local_path.to_path_buf());
+            return Ok(false);
+        }
+        if meta.is_dir() {
+            let is_empty = std::fs::read_dir(local_path)?.next().is_none();
+            if !is_empty && !history.stale.is_empty() {
+                // Files of the previous folder go to the trash first.
+                history.replaced.insert(local_path.to_path_buf());
+                return Ok(false);
+            }
+            engine
+                .set_local_file(&entry.item.path, &being_replaced())
+                .await?;
+            tokio::fs::remove_dir(local_path).await?;
+        } else {
+            engine
+                .set_local_file(&entry.item.path, &being_replaced())
+                .await?;
+            move_materialized_path_to_trash(local_path).await?;
+        }
+    } else if current.is_none()
+        // A missing path in this state is being deleted, downloaded for the
+        // first time or uploaded and removed right away.
+        && (history.just_disappeared(local_path, missing_before)
+            || matches!(entry.state, Some(FileState::Syncing)))
+    {
+        return Ok(false);
+    } else if current.is_some() && !is_dir {
+        Box::pin(update_local_file(engine, sync_root, cache_root, local_path, entry)).await?;
+        return Ok(true);
+    }
+
+    if let Some(parent) = local_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if !is_dir {
+        Box::pin(create_local_file(engine, cache_root, local_path, entry)).await?;
+        return Ok(true);
+    }
+    tokio::fs::create_dir_all(local_path).await?;
+    let record = local_file_record(&tokio::fs::metadata(local_path).await?, None);
+    let is_recorded = entry.local.as_ref().is_some_and(|recorded| {
+        recorded.inode == record.inode && recorded.created_ns == record.created_ns
+    });
+    if !is_recorded {
+        engine.set_local_file(&entry.item.path, &record).await?;
+    }
+    Ok(true)
 }
 
 /// Puts a missing file into the sync folder: with content if there is any,
@@ -291,7 +405,7 @@ async fn update_local_file(
     if entry.dirty {
         return Ok(());
     }
-    let meta = tokio::fs::metadata(local_path).await?;
+    let meta = tokio::fs::symlink_metadata(local_path).await?;
     if !meta.is_file() || matches_record(&entry, &meta) && is_local_file_current(&entry) {
         return Ok(());
     }
@@ -349,6 +463,7 @@ async fn update_local_file(
     // The offline copy was removed.
     let file = tokio::fs::OpenOptions::new()
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(local_path)
         .await?;
     if !matches_record(&entry, &file.metadata().await?) {

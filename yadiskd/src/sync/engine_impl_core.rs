@@ -687,6 +687,7 @@ impl SyncEngine {
             LocalEvent::Mkdir { path } => self.enqueue_mkdir(&path).await,
             LocalEvent::Delete { path } => self.enqueue_delete(&path).await,
             LocalEvent::Move { from, to } => self.ingest_local_move(&from, &to).await,
+            LocalEvent::Rescan => Ok(0),
         }
     }
 

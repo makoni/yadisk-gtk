@@ -4,15 +4,27 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
+use notify::event::Flag;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalEvent {
-    Upload { path: String },
-    Mkdir { path: String },
-    Delete { path: String },
-    Move { from: String, to: String },
+    Upload {
+        path: String,
+    },
+    Mkdir {
+        path: String,
+    },
+    Delete {
+        path: String,
+    },
+    Move {
+        from: String,
+        to: String,
+    },
+    /// Some events were lost, so the whole folder has to be looked at.
+    Rescan,
 }
 
 /// How long an unpaired "renamed from" event waits for its "renamed to" half
@@ -26,11 +38,16 @@ pub fn start_notify_watcher(
     let (tx, rx) = mpsc::unbounded_channel();
     let root = root.to_path_buf();
     let (raw_tx, raw_rx) = std::sync::mpsc::channel::<Event>();
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-        if let Ok(event) = res {
-            let _ = raw_tx.send(event);
-        }
-    })?;
+    let on_event = move |res: notify::Result<Event>| {
+        let event = res.unwrap_or_else(|err| {
+            eprintln!("[yadiskd] cannot watch a part of the folder: {err}");
+            Event::new(EventKind::Other).set_flag(Flag::Rescan)
+        });
+        let _ = raw_tx.send(event);
+    };
+    // What is behind a symbolic link is not a part of the folder.
+    let config = notify::Config::default().with_follow_symlinks(false);
+    let mut watcher = RecommendedWatcher::new(on_event, config)?;
     watcher.watch(root.as_path(), RecursiveMode::Recursive)?;
 
     // The thread ends once the watcher (and with it `raw_tx`) is dropped.
@@ -90,6 +107,11 @@ impl RenameCoalescer {
     fn push(&mut self, event: Event, now: Instant) -> Vec<LocalEvent> {
         use notify::event::{ModifyKind, RenameMode};
 
+        if event.need_rescan() {
+            let mut out = self.flush_where(|_| true);
+            out.push(LocalEvent::Rescan);
+            return out;
+        }
         if let (EventKind::Modify(ModifyKind::Name(mode)), Some(tracker)) =
             (event.kind, event.attrs.tracker())
         {
@@ -209,11 +231,9 @@ fn map_event(root: &Path, event: Event) -> Vec<LocalEvent> {
             .paths
             .into_iter()
             .filter_map(|path| map_created_path(root, &path))
-            .collect(),
-        EventKind::Modify(notify::event::ModifyKind::Data(_)) => event
-            .paths
-            .into_iter()
-            .filter_map(|path| map_modified_path(root, &path))
+            // A file is still empty now. It is reported when it is closed, or
+            // found by the regular scan.
+            .filter(|event| matches!(event, LocalEvent::Mkdir { .. }))
             .collect(),
         EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write)) => {
             event
@@ -247,17 +267,16 @@ fn map_created_path(root: &Path, path: &Path) -> Option<LocalEvent> {
     if meta.is_dir() {
         Some(LocalEvent::Mkdir { path: remote })
     } else {
-        Some(LocalEvent::Upload { path: remote })
+        meta.is_file()
+            .then_some(LocalEvent::Upload { path: remote })
     }
 }
 
 fn map_modified_path(root: &Path, path: &Path) -> Option<LocalEvent> {
     let remote = to_remote_path(root, path)?;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.is_dir() {
-        return None;
-    }
-    Some(LocalEvent::Upload { path: remote })
+    meta.is_file()
+        .then_some(LocalEvent::Upload { path: remote })
 }
 
 fn to_remote_path(root: &Path, path: &Path) -> Option<String> {
@@ -266,7 +285,7 @@ fn to_remote_path(root: &Path, path: &Path) -> Option<String> {
     }
     let relative = path.strip_prefix(root).ok()?;
     let remote = PathBuf::from("/").join(relative);
-    Some(remote.to_string_lossy().replace('\\', "/"))
+    Some(remote.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -274,26 +293,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_modify_event_to_upload() {
+    fn unfinished_files_are_not_reported() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let file = root.join("Docs/A.txt");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let file = root.join("A.txt");
         std::fs::write(&file, b"x").unwrap();
-        let event = Event {
-            kind: EventKind::Modify(notify::event::ModifyKind::Data(
+        for kind in [
+            EventKind::Create(notify::event::CreateKind::File),
+            EventKind::Modify(notify::event::ModifyKind::Data(
                 notify::event::DataChange::Any,
             )),
-            paths: vec![file],
-            attrs: Default::default(),
-        };
-        let mapped = map_event(root, event);
-        assert_eq!(
-            mapped,
-            vec![LocalEvent::Upload {
-                path: "/Docs/A.txt".into()
-            }]
-        );
+        ] {
+            assert!(map_event(root, Event::new(kind).add_path(file.clone())).is_empty());
+        }
+    }
+
+    #[test]
+    fn lost_events_are_reported() {
+        let mut renames = RenameCoalescer::new(PathBuf::from("/tmp/root"));
+        let lost = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        assert_eq!(renames.push(lost, Instant::now()), [LocalEvent::Rescan]);
+    }
+
+    #[test]
+    fn backslash_is_a_part_of_the_name() {
+        let path = to_remote_path(Path::new("/root"), Path::new("/root/Docs\\a.txt"));
+        assert_eq!(path.as_deref(), Some("/Docs\\a.txt"));
     }
 
     #[test]
@@ -427,51 +452,22 @@ mod tests {
     }
 
     #[test]
-    fn maps_symlink_create_event_to_upload_for_explicit_engine_rejection() {
+    fn links_and_pipes_are_left_alone() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let target = root.join("target.txt");
-        let link = root.join("Docs/link.txt");
-        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-        std::fs::write(&target, b"x").unwrap();
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        let event = Event {
-            kind: EventKind::Create(notify::event::CreateKind::File),
-            paths: vec![link],
-            attrs: Default::default(),
-        };
-        let mapped = map_event(root, event);
-        assert_eq!(
-            mapped,
-            vec![LocalEvent::Upload {
-                path: "/Docs/link.txt".into()
-            }]
-        );
-    }
-
-    #[test]
-    fn maps_symlink_modify_event_to_upload_for_explicit_engine_rejection() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let target = root.join("target.txt");
-        let link = root.join("Docs/link.txt");
-        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-        std::fs::write(&target, b"x").unwrap();
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        let event = Event {
-            kind: EventKind::Modify(notify::event::ModifyKind::Data(
-                notify::event::DataChange::Any,
+        let link = root.join("link.txt");
+        std::fs::write(root.join("target.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("target.txt"), &link).unwrap();
+        for kind in [
+            EventKind::Modify(notify::event::ModifyKind::Name(
+                notify::event::RenameMode::To,
             )),
-            paths: vec![link],
-            attrs: Default::default(),
-        };
-        let mapped = map_event(root, event);
-        assert_eq!(
-            mapped,
-            vec![LocalEvent::Upload {
-                path: "/Docs/link.txt".into()
-            }]
-        );
+            EventKind::Access(notify::event::AccessKind::Close(
+                notify::event::AccessMode::Write,
+            )),
+        ] {
+            assert!(map_event(root, Event::new(kind).add_path(link.clone())).is_empty());
+        }
     }
 
     #[test]
@@ -490,8 +486,8 @@ mod tests {
                 attrs: Default::default(),
             },
             Event {
-                kind: EventKind::Modify(notify::event::ModifyKind::Data(
-                    notify::event::DataChange::Any,
+                kind: EventKind::Access(notify::event::AccessKind::Close(
+                    notify::event::AccessMode::Write,
                 )),
                 paths: vec![target.clone()],
                 attrs: Default::default(),
@@ -524,6 +520,7 @@ mod tests {
                 !path.contains(".goutputstream-")
             }
             LocalEvent::Delete { path } => !path.contains(".goutputstream-"),
+            LocalEvent::Rescan => false,
             LocalEvent::Move { from, to } => {
                 !from.contains(".goutputstream-") && !to.contains(".goutputstream-")
             }

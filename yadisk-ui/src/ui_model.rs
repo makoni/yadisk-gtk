@@ -253,6 +253,12 @@ fn localize_daemon_message(message: &str) -> String {
         "folder is not mounted" => tr(
             "The folder is not mounted. Check that the FUSE helper is installed, then press Restart.",
         ),
+        "folder is not watched" => tr(
+            "Changes in the folder are noticed with a delay: the system limit for watched folders is reached, or some folders cannot be read.",
+        ),
+        "folder is incomplete" => {
+            tr("Some files cannot be stored in the folder. The service log tells which.")
+        }
         "sync engine reported an error" => tr("Sync engine reported an error"),
         other => other.to_string(),
     }

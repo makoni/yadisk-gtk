@@ -167,6 +167,11 @@ impl ksni::Tray for YadiskTray {
     }
 }
 
+/// Without this a finished process stays in the process table.
+fn reap(mut child: std::process::Child) {
+    std::thread::spawn(move || child.wait());
+}
+
 fn launch_ui_from_tray() {
     if activate_running_ui_from_tray() {
         return;
@@ -175,7 +180,7 @@ fn launch_ui_from_tray() {
     let mut last_error: Option<String> = None;
     for candidate in ui_launch_candidates() {
         match std::process::Command::new(&candidate).spawn() {
-            Ok(_) => return,
+            Ok(child) => return reap(child),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 last_error = Some(format!("launch target not found: {}", candidate.display()));
             }
@@ -258,11 +263,12 @@ fn open_sync_root_from_tray() {
         );
         return;
     }
-    if let Err(err) = std::process::Command::new("xdg-open").arg(&path).spawn() {
-        eprintln!(
+    match std::process::Command::new("xdg-open").arg(&path).spawn() {
+        Ok(child) => reap(child),
+        Err(err) => eprintln!(
             "[yadiskd] warning: failed to open sync root from tray ({}): {err}",
             path.display()
-        );
+        ),
     }
 }
 

@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+libc = "0.2.186"
 anyhow = "1.0"
 dotenvy = "0.15"
 ashpd = { version = "0.13.11", default-features = false, features = ["secret", "tokio", "trash"] }
