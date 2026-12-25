@@ -202,7 +202,7 @@ fn prefix_variants(prefix: &str) -> [String; 2] {
     [prefix.to_string(), prefix.to_string()]
 }
 
-fn relocated_path(path: &str, from: &str, to: &str) -> Option<String> {
+pub(crate) fn relocated_path(path: &str, from: &str, to: &str) -> Option<String> {
     let rest = path.strip_prefix(from)?;
     (rest.is_empty() || rest.starts_with('/')).then(|| format!("{to}{rest}"))
 }

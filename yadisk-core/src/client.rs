@@ -17,6 +17,8 @@ pub enum YadiskError {
         body: String,
         retry_after: Option<u64>,
     },
+    #[error("the folder keeps changing while it is listed")]
+    UnstableListing,
     #[error("api response missing embedded items")]
     MissingEmbedded,
 }
@@ -28,6 +30,8 @@ pub enum ApiErrorClass {
     Transient,
     Permanent,
 }
+
+const LISTING_ATTEMPTS: u32 = 5;
 
 #[derive(Clone)]
 pub struct YadiskClient {
@@ -255,24 +259,46 @@ impl YadiskClient {
         page_size: u32,
         fields: Option<&[&str]>,
     ) -> Result<Vec<Resource>, YadiskError> {
-        let page_size = page_size.max(1);
-        let mut offset = 0u32;
-        let mut items = Vec::new();
-        loop {
-            let page = self
-                .list_directory_with_fields(path, Some(page_size), Some(offset), fields)
-                .await?;
-            if page.items.is_empty() {
-                break;
-            }
-            offset = offset.saturating_add(page.items.len() as u32);
-            let total = page.total;
-            items.extend(page.items);
-            if offset >= total {
-                break;
+        for _ in 0..LISTING_ATTEMPTS {
+            if let Some(items) = self.list_pages(path, page_size.max(2), fields).await? {
+                return Ok(items);
             }
         }
-        Ok(items)
+        Err(YadiskError::UnstableListing)
+    }
+
+    /// Returns `None` if the folder has changed meanwhile. Pages are counted from
+    /// the start, so an item would be left out after a deletion on an earlier
+    /// page. To notice that, each page starts with the last item of the one
+    /// before.
+    async fn list_pages(
+        &self,
+        path: &str,
+        page_size: u32,
+        fields: Option<&[&str]>,
+    ) -> Result<Option<Vec<Resource>>, YadiskError> {
+        let mut items: Vec<Resource> = Vec::new();
+        loop {
+            let offset = items.len().saturating_sub(1) as u32;
+            let mut page = self
+                .list_directory_with_fields(path, Some(page_size), Some(offset), fields)
+                .await?;
+            if let Some(last) = items.last() {
+                if page
+                    .items
+                    .first()
+                    .is_none_or(|first| first.path != last.path)
+                {
+                    return Ok(None);
+                }
+                page.items.remove(0);
+            }
+            let is_end = page.items.is_empty();
+            items.extend(page.items);
+            if is_end || items.len() >= page.total as usize {
+                return Ok(Some(items));
+            }
+        }
     }
 
     pub async fn get_download_link(&self, path: &str) -> Result<TransferLink, YadiskError> {

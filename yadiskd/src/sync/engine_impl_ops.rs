@@ -218,35 +218,16 @@ impl SyncEngine {
                     tokio::fs::create_dir_all(parent).await?;
                 }
                 tokio::fs::copy(&source, &renamed_source).await?;
-                let conflict_item = self
-                    .index
-                    .upsert_item(&ItemInput {
-                        path: renamed_local.clone(),
-                        parent_path: parent_path(&renamed_local),
-                        name: renamed_local
-                            .split('/')
-                            .next_back()
-                            .unwrap_or(renamed_local.as_str())
-                            .to_string(),
-                        item_type: ItemType::File,
-                        size: Some(local_version.size as i64),
-                        modified: Some(local_version.modified),
-                        hash: Some(local_version.hash.clone()),
-                        resource_id: None,
-                        last_synced_hash: None,
-                        last_synced_modified: None,
-                    })
-                    .await?;
-                self.upload_path_from_source(
-                    &renamed_local,
-                    &renamed_source,
-                    &conflict_item,
-                    &local_version,
-                )
-                .await?;
+                self.enqueue_upload(&renamed_local).await?;
                 if let Some(remote) = &remote {
-                    let current = self.apply_remote_snapshot(path, remote).await?;
-                    Box::pin(self.fetch_remote_content(&current)).await?;
+                    // Queued separately: if one of them fails, only that one is
+                    // repeated.
+                    self.apply_remote_snapshot(path, remote).await?;
+                    self.index.set_synced_version(item.id, None, None).await?;
+                    self.index
+                        .set_state(item.id, FileState::CloudOnly, None, None)
+                        .await?;
+                    self.enqueue_download(path).await?;
                 }
             }
         }
@@ -338,9 +319,20 @@ impl SyncEngine {
         item: &ItemRecord,
         local_version: &LocalFileVersion,
     ) -> Result<(), EngineError> {
-        let link = self
-            .call_with_fresh_client(|client| async move { client.get_upload_link(path, true).await })
-            .await?;
+        let get_link = || {
+            self.call_with_fresh_client(|client| async move {
+                client.get_upload_link(path, true).await
+            })
+        };
+        let link = match get_link().await {
+            Err(err)
+                if has_api_status(&err, reqwest::StatusCode::CONFLICT)
+                    && self.create_remote_parents(path).await? =>
+            {
+                get_link().await?
+            }
+            link => link?,
+        };
         self.index
             .set_uploading_hash(item.id, Some(&local_version.hash))
             .await?;
@@ -613,11 +605,27 @@ impl SyncEngine {
     /// Repeats on the server a rename the index already contains.
     async fn execute_relocated_move(&self, payload: &MovePayload) -> Result<(), EngineError> {
         let (from, to) = (payload.from.as_str(), payload.path.as_str());
-        let moved = self
-            .call_with_fresh_client(|client| async move {
+        let request = || {
+            self.call_with_fresh_client(|client| async move {
                 client.move_resource(from, to, payload.overwrite).await
             })
-            .await;
+        };
+        let is_conflict = |err: &EngineError| has_api_status(err, reqwest::StatusCode::CONFLICT);
+        let mut moved = request().await;
+        if moved.as_ref().is_err_and(is_conflict) && self.create_remote_parents(to).await? {
+            moved = request().await;
+        }
+        if !payload.overwrite && moved.as_ref().is_err_and(is_conflict) {
+            match self
+                .call_with_fresh_client(|client| async move { client.get_resource(from).await })
+                .await
+            {
+                Ok(_) => return Err(EngineError::NameTaken(to.to_string())),
+                // An earlier attempt has succeeded.
+                Err(err) if is_not_found(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
         match moved {
             Ok(Some(link)) => return self.wait_for_operation(link.href.as_str()).await,
             Ok(None) => return Ok(()),
@@ -650,8 +658,40 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Creates the folders a file is to be put in, if they are missing. Returns
+    /// whether there was anything to create.
+    async fn create_remote_parents(&self, path: &str) -> Result<bool, EngineError> {
+        let mut missing = Vec::new();
+        for folder in ancestors(path) {
+            let name = folder.as_str();
+            match self
+                .call_with_fresh_client(|client| async move { client.get_resource(name).await })
+                .await
+            {
+                Ok(_) => break,
+                Err(err) if is_not_found(&err) => missing.push(folder),
+                Err(err) => return Err(err),
+            }
+        }
+        for folder in missing.iter().rev() {
+            let name = folder.as_str();
+            match self
+                .call_with_fresh_client(|client| async move { client.create_folder(name).await })
+                .await
+            {
+                // Created by somebody else a moment ago.
+                Err(err) if has_api_status(&err, reqwest::StatusCode::CONFLICT) => {}
+                result => {
+                    result?;
+                }
+            }
+        }
+        Ok(!missing.is_empty())
+    }
+
     async fn wait_for_operation(&self, operation_url: &str) -> Result<(), EngineError> {
-        for attempt in 0..10u32 {
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        for attempt in 0u32.. {
             match self
                 .call_with_fresh_client(
                     |client| async move { client.get_operation_status(operation_url).await },
@@ -660,6 +700,7 @@ impl SyncEngine {
             {
                 OperationStatus::Success => return Ok(()),
                 OperationStatus::Failure => return Err(EngineError::OperationFailed),
+                OperationStatus::InProgress if Instant::now() > deadline => break,
                 OperationStatus::InProgress => {
                     tokio::time::sleep(self.backoff.delay(attempt)).await;
                 }

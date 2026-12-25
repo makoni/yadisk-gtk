@@ -1490,3 +1490,249 @@ fn mount_path_is_spelled_like_the_kernel_does() {
         assert_eq!(real_mount_path(&root.join(spelled)), root.join("real/Disk"));
     }
 }
+
+impl Harness {
+    /// Works through the queue without waiting before repeated attempts.
+    async fn work_until_done(&self) {
+        for _ in 0..8 {
+            self.work().await;
+            sqlx::query("UPDATE ops_queue SET retry_at = NULL")
+                .execute(self.index.pool())
+                .await
+                .unwrap();
+        }
+    }
+
+    fn requested(&self, route: &str) -> bool {
+        let disk = self.disk.0.lock().unwrap();
+        disk.log.iter().any(|request| request.starts_with(route))
+    }
+
+    async fn visible(&self, folder: &str) -> Vec<String> {
+        let entries = self.index.list_children(folder).await.unwrap();
+        entries.into_iter().map(|entry| entry.item.path).collect()
+    }
+}
+
+#[tokio::test]
+async fn folder_names_that_differ_in_case_are_different() {
+    for (from, to) in [("disk:/Docs", "disk:/docs"), ("disk:/tmp", "disk:/docs")] {
+        let h = Harness::start(&[("disk:/Docs", None), ("disk:/tmp", None)]).await;
+        h.save("disk:/Docs/new.txt", b"text").await;
+        h.engine.rename_path(from, to).await.unwrap();
+        h.finish().await;
+        assert!(h.has_remote_content(b"text"), "{from}");
+    }
+}
+
+#[tokio::test]
+async fn moving_into_a_new_folder_reaches_the_cloud() {
+    let h = Harness::start(&[("disk:/a.txt", Some(b"A"))]).await;
+    h.engine.make_directory("disk:/N").await.unwrap();
+    h.engine
+        .rename_path("disk:/a.txt", "disk:/N/a.txt")
+        .await
+        .unwrap();
+    // The folder is renamed before anything has reached the cloud.
+    h.engine.rename_path("disk:/N", "disk:/M").await.unwrap();
+    h.finish().await;
+    assert_eq!(h.remote(), [dir("disk:/M"), file("disk:/M/a.txt", b"A")]);
+    assert_eq!(h.visible("disk:/M").await, ["disk:/M/a.txt"]);
+}
+
+#[tokio::test]
+async fn rename_does_not_replace_what_another_device_has_added() {
+    let h = Harness::start(&[
+        ("disk:/draft.txt", Some(b"draft")),
+        ("disk:/X", None),
+        ("disk:/X/2.jpg", Some(b"mine")),
+        ("disk:/old.txt", Some(b"old")),
+    ])
+    .await;
+    for (path, content) in [
+        ("disk:/report.txt", Some(&b"colleague"[..])),
+        ("disk:/Photos", None),
+        ("disk:/Photos/1.jpg", Some(b"photo")),
+        ("disk:/tmp.txt", Some(b"their tmp")),
+    ] {
+        h.disk.0.lock().unwrap().put(path, content);
+    }
+    for (from, to) in [
+        ("disk:/draft.txt", "disk:/report.txt"),
+        ("disk:/X", "disk:/Photos"),
+        // Leaves the name again before the first rename is sent.
+        ("disk:/old.txt", "disk:/tmp.txt"),
+        ("disk:/tmp.txt", "disk:/final.txt"),
+    ] {
+        h.engine.rename_path(from, to).await.unwrap();
+    }
+    h.engine.remove_path("disk:/Photos/2.jpg").await.unwrap();
+    h.finish().await;
+    for kept in [&b"colleague"[..], b"photo", b"their tmp", b"draft"] {
+        assert!(h.has_remote_content(kept), "{kept:?}");
+    }
+    assert!(!h.has_remote_content(b"mine"));
+    assert!(h.remote().contains(&file("disk:/final.txt", b"old")));
+    let remote: Vec<_> = h.remote().into_iter().map(|(path, _)| path).collect();
+    let local = h.index.list_tree("disk:/").await.unwrap();
+    let local: Vec<_> = local.into_iter().map(|entry| entry.item.path).collect();
+    assert_eq!(local, remote);
+}
+
+#[tokio::test]
+async fn new_file_in_a_folder_deleted_in_the_cloud_is_uploaded() {
+    let h = Harness::start(&[("disk:/D", None), ("disk:/D/a.txt", Some(b"A"))]).await;
+    h.fail(UPLOAD, Some(503));
+    h.save("disk:/D/new.txt", b"text").await;
+    h.work().await;
+    h.disk.0.lock().unwrap().entries.clear();
+    h.poll().await;
+    assert_eq!(h.visible("disk:/D").await, ["disk:/D/new.txt"]);
+    assert_eq!(h.visible("disk:/").await, ["disk:/D"]);
+    h.fail(UPLOAD, None);
+    h.finish().await;
+    assert_eq!(
+        h.remote(),
+        [dir("disk:/D"), file("disk:/D/new.txt", b"text")]
+    );
+}
+
+#[tokio::test]
+async fn new_file_follows_its_folder_renamed_in_the_cloud() {
+    let h = Harness::start(&[("disk:/D", None), ("disk:/D/a.txt", Some(b"A"))]).await;
+    h.fail(UPLOAD, Some(503));
+    h.save("disk:/D/new.txt", b"text").await;
+    h.engine.make_directory("disk:/D/sub").await.unwrap();
+    h.save("disk:/D/sub/deep.txt", b"deep").await;
+    h.fail("PUT /v1/disk/resources ", Some(503));
+    h.work().await;
+    h.remote_rename("disk:/D", "disk:/E");
+    h.remote_rename("disk:/D/a.txt", "disk:/E/a.txt");
+    h.poll().await;
+    h.fail(UPLOAD, None);
+    h.fail("PUT /v1/disk/resources ", None);
+    h.finish().await;
+    assert_eq!(
+        h.remote(),
+        [
+            dir("disk:/E"),
+            file("disk:/E/a.txt", b"A"),
+            file("disk:/E/new.txt", b"text"),
+            dir("disk:/E/sub"),
+            file("disk:/E/sub/deep.txt", b"deep"),
+        ]
+    );
+    assert_eq!(h.visible("disk:/").await, ["disk:/E"]);
+}
+
+#[tokio::test]
+async fn folder_moved_out_does_not_come_back_with_an_unsent_file() {
+    let mut h = Harness::start(&[("disk:/D", None), ("disk:/D/a.txt", Some(b"A"))]).await;
+    h.fail(UPLOAD, Some(503));
+    std::fs::write(h.local("D/new.txt"), b"new").unwrap();
+    h.events().await;
+    h.work().await;
+    let outside = tempfile::tempdir_in(h.sync.path().parent().unwrap()).unwrap();
+    std::fs::rename(h.local("D"), outside.path().join("D")).unwrap();
+    h.fail(UPLOAD, None);
+    h.settle().await;
+    h.work_until_done().await;
+    h.settle().await;
+    assert_eq!(h.remote(), []);
+    assert!(h.index.list_tree("disk:/").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_download_after_a_conflict_makes_no_further_copies() {
+    let h = Harness::start(&[("disk:/a.txt", Some(b"A"))]).await;
+    h.download_all(&["disk:/a.txt"]).await;
+    h.disk.0.lock().unwrap().put("disk:/a.txt", Some(b"theirs"));
+    h.fail("GET /content", Some(503));
+    h.save("disk:/a.txt", b"mine").await;
+    h.work_until_done().await;
+    h.fail("GET /content", None);
+    h.finish().await;
+    assert_eq!(h.remote().len(), 2);
+    assert!(h.has_remote_content(b"mine"));
+    assert_eq!(h.cached("disk:/a.txt").as_deref(), Some(&b"theirs"[..]));
+}
+
+#[tokio::test]
+async fn refused_eviction_does_not_stop_the_upload() {
+    let h = Harness::start(&[("disk:/a.txt", Some(b"A"))]).await;
+    h.download_all(&["disk:/a.txt"]).await;
+    h.save("disk:/a.txt", b"mine").await;
+    h.disk.0.lock().unwrap().delay = Duration::from_millis(100);
+    let (_, evicted) = tokio::join!(h.work(), async {
+        while !h.requested("PUT /content") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        h.engine.evict_path("disk:/a.txt").await
+    });
+    assert!(evicted.is_err());
+    assert_eq!(h.remote(), [file("disk:/a.txt", b"mine")]);
+    assert!(!h.engine.has_active_or_queued_work().await.unwrap());
+}
+
+#[tokio::test]
+async fn file_is_updated_again_after_a_failed_update() {
+    let h = Harness::start(&[("disk:/a.txt", Some(b"A"))]).await;
+    h.download_all(&["disk:/a.txt"]).await;
+    h.fail("GET /content", Some(404));
+    h.disk.0.lock().unwrap().put("disk:/a.txt", Some(b"v2"));
+    h.poll().await;
+    h.work_until_done().await;
+    h.fail("GET /content", None);
+    h.disk.0.lock().unwrap().put("disk:/a.txt", Some(b"v3"));
+    h.finish().await;
+    assert_eq!(h.cached("disk:/a.txt").as_deref(), Some(&b"v3"[..]));
+}
+
+#[tokio::test]
+async fn unfinished_download_does_not_use_a_name_of_the_user() {
+    let h = Harness::start(&[
+        ("disk:/a.txt", Some(b"A")),
+        ("disk:/a.txt.partial", Some(b"P")),
+    ])
+    .await;
+    h.download_all(&["disk:/a.txt.partial", "disk:/a.txt"])
+        .await;
+    assert_eq!(h.cached("disk:/a.txt.partial").as_deref(), Some(&b"P"[..]));
+}
+
+#[tokio::test]
+async fn file_uploaded_during_a_listing_is_not_dropped() {
+    let h = Harness::start(&[("disk:/a.txt", Some(b"A"))]).await;
+    h.download_all(&["disk:/a.txt"]).await;
+    h.save("disk:/a.txt", b"mine").await;
+    {
+        let mut disk = h.disk.0.lock().unwrap();
+        disk.entries.clear();
+        disk.delay = Duration::from_millis(500);
+    }
+    tokio::join!(h.poll(), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        h.disk.0.lock().unwrap().delay = Duration::ZERO;
+        h.work().await;
+    });
+    assert_eq!(h.visible("disk:/").await, ["disk:/a.txt"]);
+}
+
+#[tokio::test]
+async fn maintenance_of_the_service_does_not_undo_changes() {
+    let h = Harness::start(&[("disk:/a.txt", Some(b"A"))]).await;
+    h.fail("PUT /v1/disk/resources/move", Some(423));
+    h.engine
+        .rename_path("disk:/a.txt", "disk:/b.txt")
+        .await
+        .unwrap();
+    h.work_until_done().await;
+    assert_eq!(h.visible("disk:/").await, ["disk:/b.txt"]);
+    // The listing is left out while a rename waits, but not the network check.
+    h.fail("GET /v1/disk", Some(503));
+    assert!(h.engine.sync_directory_incremental("disk:/").await.is_err());
+    h.fail("GET /v1/disk", None);
+    h.fail("PUT /v1/disk/resources/move", None);
+    h.finish().await;
+    assert_eq!(h.remote(), [file("disk:/b.txt", b"A")]);
+}

@@ -337,7 +337,7 @@
         Mock::given(method("GET"))
             .and(path("/v1/disk/resources/download"))
             .and(query_param("path", "/Docs/A.txt"))
-            .respond_with(ResponseTemplate::new(423).set_body_string("locked"))
+            .respond_with(ResponseTemplate::new(409).set_body_string("conflict"))
             .mount(&server)
             .await;
 
