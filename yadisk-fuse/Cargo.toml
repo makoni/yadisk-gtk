@@ -6,12 +6,13 @@ license = "MIT"
 
 [features]
 default = []
-fuse-mount = ["dep:anyhow", "dep:fuser", "dep:libc", "dep:serde", "dep:tokio", "dep:yadiskd", "dep:yadisk-integrations", "dep:zbus"]
+fuse-mount = ["dep:anyhow", "dep:fuser", "dep:libc", "dep:md5", "dep:serde", "dep:tokio", "dep:yadiskd", "dep:yadisk-integrations", "dep:zbus"]
 
 [dependencies]
 anyhow = { version = "1.0", optional = true }
 fuser = { version = "0.17.0", optional = true }
 libc = { version = "0.2.186", optional = true }
+md5 = { version = "0.8.0", optional = true }
 serde = { version = "1.0", optional = true }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "signal", "time"], optional = true }
 yadiskd = { path = "../yadiskd", optional = true }

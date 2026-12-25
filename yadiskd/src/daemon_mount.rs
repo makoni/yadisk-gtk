@@ -104,7 +104,11 @@ impl SyncFolder {
         if !nothing_to_check && engine.has_token() && !self.in_sync.load(Ordering::SeqCst) {
             anyhow::bail!("the folder is still being synchronized");
         }
-        let found = scan_local_paths(&self.sync_root, &self.sync_root, &self.remote_root).await?;
+        let (found, skipped) =
+            scan_local_paths(&self.sync_root, &self.sync_root, &self.remote_root).await?;
+        if let Some(path) = skipped.first() {
+            anyhow::bail!("cannot be synchronized: {}", path.display());
+        }
         let tree = indexed_tree(engine, &self.remote_root, &self.remote_root).await?;
         let mut synced = Vec::with_capacity(found.len());
         for found in found {
@@ -291,7 +295,27 @@ fn is_in_cloud(entry: &TreeEntry, found: &ScannedPath) -> bool {
 
 pub(crate) fn is_fuse_mounted(path: &Path) -> bool {
     std::fs::read_to_string("/proc/self/mountinfo")
-        .is_ok_and(|mounts| is_mounted_in(&mounts, path))
+        .is_ok_and(|mounts| is_mounted_in(&mounts, &real_mount_path(path)))
+}
+
+/// The path as the kernel spells it. Does not look at the last folder itself:
+/// that fails if its mount has crashed.
+fn real_mount_path(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    for _ in 0..40 {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            break;
+        };
+        let real = parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(name);
+        match std::fs::read_link(&real) {
+            Ok(target) => path = real.with_file_name("").join(target),
+            Err(_) => return real,
+        }
+    }
+    path
 }
 
 fn is_mounted_in(mountinfo: &str, path: &Path) -> bool {

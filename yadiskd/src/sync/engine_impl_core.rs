@@ -72,9 +72,22 @@ impl SyncEngine {
             .collect();
 
         let mut delta = SyncDelta::default();
+        let mut moves = self
+            .begin_remote_moves(&remote_items, &local_by_resource_id, listing_started)
+            .await?;
+        let moved_away: HashSet<String> =
+            moves.values().map(|moved| moved.from.path.clone()).collect();
 
         for item in &remote_items {
-            if self.changed_since(&item.path, listing_started) {
+            let moved = moves.remove(&item.path);
+            let previous = item
+                .resource_id
+                .as_ref()
+                .and_then(|resource_id| local_by_resource_id.get(resource_id));
+            if moved.is_none()
+                && (self.changed_since(&item.path, listing_started)
+                    || previous.is_some_and(|previous| previous.path != item.path))
+            {
                 continue;
             }
             let previous_by_path = path_variants(&item.path)
@@ -107,15 +120,32 @@ impl SyncEngine {
             };
             delta.indexed += 1;
 
-            if let Some(resource_id) = &item.resource_id
-                && let Some(previous) = local_by_resource_id.get(resource_id)
-                && previous.path != item.path
+            if let Some(RemoteMove {
+                from: previous,
+                state,
+                content,
+            }) = moved
             {
-                if let Some(mut prev_state) = self.index.get_state(previous.id).await? {
+                let replaces_unsynced = input.item_type == ItemType::File
+                    && !moved_away.contains(&item.path)
+                    && self
+                        .index
+                        .get_state(record.id)
+                        .await?
+                        .is_some_and(|state| state.dirty);
+                if replaces_unsynced {
+                    // The edit stays where it is. Its upload finds out that the
+                    // cloud has another version and keeps both.
+                    if let Some(state) = state {
+                        self.keep_replaced_content(&item.path, &content, state.dirty)
+                            .await?;
+                    }
+                    self.enqueue_upload(&item.path).await?;
+                } else if let Some(mut prev_state) = state {
                     // Without its content at the new path a cached file would be
                     // recreated empty and then uploaded over the remote one.
                     if input.item_type == ItemType::File
-                        && !self.relocate_cache(&previous.path, &item.path).await
+                        && !self.place_moved_content(&content, &item.path).await
                         && matches!(prev_state.state, FileState::Cached)
                     {
                         prev_state.state = FileState::CloudOnly;
@@ -149,16 +179,18 @@ impl SyncEngine {
                         .set_state(record.id, FileState::CloudOnly, false, None)
                         .await?;
                 }
-                self.index.delete_item_by_path(&previous.path).await?;
-                self.index.delete_ops_for_path(&previous.path).await?;
-                if self
-                    .index
-                    .get_state(record.id)
-                    .await?
-                    .is_some_and(|state| state.dirty)
-                    && input.item_type == ItemType::File
+                // Another item may have taken the old path.
+                if !remote_paths.contains(&previous.path) {
+                    self.index.delete_item_by_path(&previous.path).await?;
+                }
+                if input.item_type == ItemType::File
+                    && let Some(state) = self.index.get_state(record.id).await?
                 {
-                    self.enqueue_upload(&item.path).await?;
+                    if state.dirty {
+                        self.enqueue_upload(&item.path).await?;
+                    } else if matches!(state.state, FileState::Syncing) {
+                        self.enqueue_download(&item.path).await?;
+                    }
                 }
                 delta.deleted += 1;
             } else if input.item_type == ItemType::File
@@ -669,6 +701,89 @@ impl SyncEngine {
             }
         }
         Ok(op_id)
+    }
+
+    /// Finds items that have another path in the cloud. Content whose old path
+    /// is taken by another item is set aside, because two items may have swapped
+    /// their names.
+    async fn begin_remote_moves(
+        &self,
+        remote_items: &[Resource],
+        local_by_resource_id: &HashMap<String, ItemRecord>,
+        listing_started: Instant,
+    ) -> Result<HashMap<String, RemoteMove>, EngineError> {
+        let remote_paths: HashSet<&str> = remote_items.iter().map(|r| r.path.as_str()).collect();
+        let mut moves = HashMap::new();
+        for item in remote_items {
+            let Some(from) = item
+                .resource_id
+                .as_ref()
+                .and_then(|resource_id| local_by_resource_id.get(resource_id))
+                .filter(|from| from.path != item.path)
+            else {
+                continue;
+            };
+            if self.changed_since(&item.path, listing_started)
+                || self.changed_since(&from.path, listing_started)
+            {
+                continue;
+            }
+            let state = self.index.get_state(from.id).await?;
+            let mut content = cache_path_for(&self.cache_root, &from.path)?;
+            if from.item_type == ItemType::File && remote_paths.contains(from.path.as_str()) {
+                let aside = self
+                    .cache_root
+                    .join(format!("{PARTIAL_COPY_PREFIX}moved-{}", from.id));
+                match tokio::fs::rename(&content, &aside).await {
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+                    _ => content = aside,
+                }
+            }
+            self.index.delete_ops_for_path(&from.path).await?;
+            moves.insert(
+                item.path.clone(),
+                RemoteMove {
+                    from: from.clone(),
+                    state,
+                    content,
+                },
+            );
+        }
+        Ok(moves)
+    }
+
+    /// Returns whether the content is available at the new path.
+    async fn place_moved_content(&self, content: &std::path::Path, path: &str) -> bool {
+        let Ok(target) = cache_path_for(&self.cache_root, path) else {
+            return false;
+        };
+        if let Some(parent) = target.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        if tokio::fs::rename(content, &target).await.is_ok() {
+            return true;
+        }
+        // What is there belongs to the item that was replaced.
+        let _ = tokio::fs::remove_file(&target).await;
+        false
+    }
+
+    /// The path of a moved file is taken by a local edit.
+    async fn keep_replaced_content(
+        &self,
+        path: &str,
+        content: &std::path::Path,
+        is_unsynced: bool,
+    ) -> Result<(), EngineError> {
+        if !is_unsynced {
+            let _ = tokio::fs::remove_file(content).await;
+            return Ok(());
+        }
+        let copy = conflict_path(path, now_unix());
+        if self.place_moved_content(content, &copy).await {
+            self.enqueue_upload(&copy).await?;
+        }
+        Ok(())
     }
 
     /// Moves a cached copy along with its item. Returns whether the content is

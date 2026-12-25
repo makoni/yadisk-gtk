@@ -15,19 +15,19 @@ use time::format_description::well_known::Rfc3339;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use tokio_util::sync::CancellationToken;
-use yadisk_core::{DiskInfo, OperationStatus, ResourceType, YadiskClient};
+use yadisk_core::{DiskInfo, OperationStatus, Resource, ResourceType, YadiskClient};
 
 use crate::storage::{OAuthState, TokenStore};
 use crate::token_provider::{TokenProvider, TokenProviderError};
 
 use super::backoff::Backoff;
-use super::conflict::{self, ConflictDecision, FileMetadata};
+use super::conflict::{self, ConflictDecision, FileMetadata, conflict_path};
 use super::index::{
     ConflictRecord, FileState, IndexError, IndexStore, ItemInput, ItemRecord, ItemType, LocalFile,
-    StateMeta, TreeEntry,
+    StateMeta, StateRecord, TreeEntry,
 };
 use super::local_watcher::LocalEvent;
-use super::paths::{PathError, cache_path_for};
+use super::paths::{PARTIAL_COPY_PREFIX, PathError, cache_path_for};
 use super::queue::{Operation, OperationKind};
 use super::transfer::{TransferClient, TransferError};
 
@@ -201,6 +201,14 @@ struct LocalFileVersion {
     modified: i64,
     size: u64,
     meta: FileMetadata,
+}
+
+/// A file or folder that has another path in the cloud than here.
+struct RemoteMove {
+    from: ItemRecord,
+    state: Option<StateRecord>,
+    /// Where its cached content is now.
+    content: PathBuf,
 }
 
 fn describes_same_item(known: &ItemRecord, found: &ItemInput) -> bool {
