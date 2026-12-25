@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,7 +84,8 @@ struct Content {
     file: Option<File>,
     staged: Option<Staged>,
     dirty: bool,
-    /// Hash of the version the content is based on.
+    /// Hash of the version the content is based on. Not known while
+    /// that version is being uploaded, then found out by the next change.
     base: Option<String>,
 }
 
@@ -182,6 +183,24 @@ fn state_name(entry: &TreeEntry) -> &'static str {
     }
 }
 
+/// Returns the hash the cloud has for the same content.
+fn copy_and_hash(source: &mut File, target: &mut impl Write) -> std::io::Result<String> {
+    source.seek(SeekFrom::Start(0))?;
+    let mut hash = md5::Context::new();
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        match source.read(&mut buffer) {
+            Ok(0) => return Ok(format!("{:x}", hash.finalize())),
+            Ok(read) => {
+                hash.consume(&buffer[..read]);
+                target.write_all(&buffer[..read])?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// The version a change to the current content is based on. While an earlier
 /// change is still being uploaded, its version is not known yet.
 fn base_version(entry: &TreeEntry) -> Option<String> {
@@ -206,6 +225,16 @@ impl Mounted {
         cache_path_for(&self.cache_root, &entry.item.path)
             .ok()
             .filter(|path| path.is_file())
+    }
+
+    /// The version the user replaces without having opened it.
+    fn current_version(&self, entry: &TreeEntry) -> Option<String> {
+        if entry.dirty {
+            let mut file = File::open(self.cached(entry)?).ok()?;
+            return copy_and_hash(&mut file, &mut std::io::sink()).ok();
+        }
+        let item = &entry.item;
+        item.last_synced_hash.clone().or_else(|| item.hash.clone())
     }
 
     fn content(&self, ino: u64) -> Option<Arc<Mutex<Content>>> {
@@ -420,8 +449,12 @@ impl Mounted {
             .map_err(io_error)?;
         let staged = Staged { path, keep: false };
         if let Some(source) = &mut content.file {
-            source.seek(SeekFrom::Start(0)).map_err(io_error)?;
-            std::io::copy(source, &mut copy).map_err(io_error)?;
+            if content.base.is_some() {
+                source.seek(SeekFrom::Start(0)).map_err(io_error)?;
+                std::io::copy(source, &mut copy).map_err(io_error)?;
+            } else {
+                content.base = Some(copy_and_hash(source, &mut copy).map_err(io_error)?);
+            }
         }
         content.file = Some(copy);
         content.staged = Some(staged);
@@ -554,14 +587,20 @@ impl Mounted {
     fn truncate(&self, ino: u64, content: &Mutex<Content>, size: u64) -> Result<()> {
         if size == 0 {
             // The old content is not needed, so do not download it.
-            let base = match self.path(ino) {
-                Ok(path) => self.entry(&path)?.as_ref().and_then(base_version),
+            let current = match self.path(ino) {
+                Ok(path) => self.entry(&path)?,
                 Err(_) => None,
             };
             let mut content = lock(content);
             if content.staged.is_none() {
+                if content.base.is_none() {
+                    content.base = match (&mut content.file, &current) {
+                        (Some(file), _) => copy_and_hash(file, &mut std::io::sink()).ok(),
+                        (None, Some(entry)) => self.current_version(entry),
+                        (None, None) => None,
+                    };
+                }
                 content.file = None;
-                content.base = base;
                 self.stage(&mut content)?;
             }
         } else {

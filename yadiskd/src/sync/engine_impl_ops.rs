@@ -8,16 +8,13 @@ impl SyncEngine {
 
         if item.item_type == ItemType::Dir {
             self.ensure_cache_dir_for_remote(path).await?;
-            let descendants = self.index.list_items_by_prefix(path).await?;
-            let states: HashMap<String, FileState> = self
-                .index
-                .list_states_by_prefix(path)
-                .await?
-                .into_iter()
-                .collect();
-            for descendant in descendants {
+            for entry in self.index.list_tree(path).await? {
+                let descendant = &entry.item;
                 if descendant.item_type == ItemType::Dir {
                     self.ensure_cache_dir_for_remote(&descendant.path).await?;
+                    if entry.dirty {
+                        continue;
+                    }
                     self.index
                         .set_state_with_meta(
                             descendant.id,
@@ -36,14 +33,8 @@ impl SyncEngine {
                     continue;
                 }
 
-                let current_state = state_for_path_variant(&states, &descendant.path)
-                    .unwrap_or(FileState::CloudOnly);
-                let should_enqueue =
-                    !matches!(&current_state, FileState::Cached | FileState::Syncing);
-                self.index
-                    .set_state(descendant.id, current_state, None, None)
-                    .await?;
-                if should_enqueue {
+                // For a file with unsynced changes this repeats the upload.
+                if !matches!(entry.state, Some(FileState::Cached | FileState::Syncing)) {
                     self.enqueue_download(&descendant.path).await?;
                 }
             }

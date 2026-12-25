@@ -18,16 +18,18 @@ fn remote_path_for(relative: &Path, remote_root: &str) -> String {
     format!("{prefix}/{}", relative.to_string_lossy())
 }
 
-/// Lists everything below `start`, parents first.
+/// Lists everything below `start`, parents first, and separately what is there
+/// but cannot be synchronized.
 async fn scan_local_paths(
     sync_root: &Path,
     start: &Path,
     remote_root: &str,
-) -> anyhow::Result<Vec<ScannedPath>> {
+) -> anyhow::Result<(Vec<ScannedPath>, Vec<PathBuf>)> {
     let (sync_root, start) = (sync_root.to_path_buf(), start.to_path_buf());
     let remote_root = remote_root.to_string();
     let found = tokio::task::spawn_blocking(move || {
         let mut found = Vec::new();
+        let mut skipped = Vec::new();
         let mut dirs = vec![start];
         while let Some(dir) = dirs.pop() {
             let entries = match std::fs::read_dir(&dir) {
@@ -35,21 +37,33 @@ async fn scan_local_paths(
                 // The folder may disappear or be unreadable; the rest still counts.
                 Err(err) => {
                     eprintln!("[yadiskd] cannot scan {}: {err}", dir.display());
+                    skipped.push(dir);
                     continue;
                 }
             };
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name.to_str().is_none_or(is_ignored_temporary_name) {
-                    continue;
-                }
-                // Does not follow symbolic links, which are left alone.
-                let Ok(meta) = entry.metadata() else {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    skipped.push(dir.clone());
                     continue;
                 };
-                if !meta.is_dir() && !meta.is_file() {
-                    continue;
+                let name = entry.file_name();
+                match name.to_str() {
+                    Some(name) if is_ignored_temporary_name(name) => continue,
+                    Some(_) => {}
+                    None => {
+                        skipped.push(entry.path());
+                        continue;
+                    }
                 }
+                // Does not follow symbolic links, which are left alone.
+                let Some(meta) = entry
+                    .metadata()
+                    .ok()
+                    .filter(|meta| meta.is_dir() || meta.is_file())
+                else {
+                    skipped.push(entry.path());
+                    continue;
+                };
                 let local = entry.path();
                 let Ok(relative) = local.strip_prefix(&sync_root) else {
                     continue;
@@ -65,7 +79,7 @@ async fn scan_local_paths(
             }
         }
         found.sort_by(|a, b| a.path.cmp(&b.path));
-        found
+        (found, skipped)
     })
     .await?;
     Ok(found)
@@ -114,7 +128,7 @@ async fn ingest_untracked_below(
     if !local_dir.is_dir() {
         return Ok(());
     }
-    let found = scan_local_paths(sync_root, &local_dir, remote_root).await?;
+    let (found, _) = scan_local_paths(sync_root, &local_dir, remote_root).await?;
     if found.is_empty() {
         return Ok(());
     }
@@ -137,6 +151,14 @@ fn is_same_inode(recorded: &LocalFile, found: &LocalFile, is_dir: bool) -> bool 
         || !is_dir && recorded.size == found.size && recorded.modified_ns == found.modified_ns
 }
 
+/// Whether there is certainly nothing at the path.
+async fn is_gone(local: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    tokio::fs::symlink_metadata(local)
+        .await
+        .is_err_and(|err| matches!(err.kind(), NotFound | NotADirectory))
+}
+
 /// Applies what happened to the folder while the daemon was not watching it:
 /// renames, deletions and new files. Edits are found by `materialize_sync_tree`.
 async fn apply_offline_changes(
@@ -153,14 +175,19 @@ async fn apply_offline_changes(
     let same_folder = engine.sync_meta(SYNC_ROOT_KEY).await?.as_ref() == Some(&identity);
 
     loop {
-        let found = scan_local_paths(sync_root, sync_root, remote_root).await?;
+        let (found, _) = scan_local_paths(sync_root, sync_root, remote_root).await?;
         let present: HashSet<&str> = found.iter().map(|found| found.path.as_str()).collect();
         let tree = indexed_tree(engine, remote_root, remote_root).await?;
-        let mut missing: Vec<(&String, &TreeEntry, &LocalFile)> = tree
-            .iter()
-            .filter(|(path, _)| !present.contains(path.as_str()))
-            .filter_map(|(path, entry)| Some((path, entry, entry.local.as_ref()?)))
-            .collect();
+        let mut missing: Vec<(&String, &TreeEntry, &LocalFile)> = Vec::new();
+        for (path, entry) in &tree {
+            let Some(local) = &entry.local else {
+                continue;
+            };
+            // The scan also leaves out what it cannot read or synchronize.
+            if !present.contains(path.as_str()) && is_gone(&sync_path_for(sync_root, path)?).await {
+                missing.push((path, entry, local));
+            }
+        }
         missing.sort_by_key(|(path, _, _)| path.as_str());
 
         let renamed = found
@@ -224,7 +251,7 @@ async fn ingest_missed_paths(
         return Ok(());
     }
     history.passes_since_scan = 0;
-    let found = scan_local_paths(sync_root, sync_root, remote_root).await?;
+    let (found, _) = scan_local_paths(sync_root, sync_root, remote_root).await?;
     let tree = indexed_tree(engine, remote_root, remote_root).await?;
     for path in found.iter().filter(|found| !tree.contains_key(&found.path)) {
         // Files deleted in the cloud wait here to be moved to the trash.

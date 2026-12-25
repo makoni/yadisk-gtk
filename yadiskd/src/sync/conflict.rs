@@ -58,7 +58,7 @@ pub fn resolve_conflict(
     }
 }
 
-fn conflict_path(path: &str, stamp: i64) -> String {
+pub(crate) fn conflict_path(path: &str, stamp: i64) -> String {
     let suffix = next_conflict_suffix();
     let (dir, name) = match path.rsplit_once('/') {
         Some((dir, name)) => (format!("{dir}/"), name),

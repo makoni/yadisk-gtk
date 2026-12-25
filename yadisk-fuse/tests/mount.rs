@@ -572,3 +572,55 @@ fn file_removed_from_the_cache_while_open_can_be_saved() {
     drop(file);
     eventually(|| m.remote() == [file_entry(b"01ab")]);
 }
+
+#[test]
+fn second_save_of_an_open_file_does_not_overwrite_a_remote_change() {
+    for saves_again in [append as fn(&Path), replace] {
+        let mounted = Mounted::new(&[("disk:/a.txt", Some(b"v1"))]);
+        mounted.start_worker();
+        // A viewer keeps the version it has opened.
+        let mut viewer = fs::File::open(mounted.path("a.txt")).unwrap();
+        viewer.read_exact(&mut [0; 2]).unwrap();
+        fs::write(mounted.path("a.txt"), b"mine").unwrap();
+        eventually(|| mounted.remote() == [file("disk:/a.txt", b"mine")]);
+        eventually(|| {
+            !mounted
+                .runtime
+                .block_on(mounted.engine.has_active_or_queued_work())
+                .unwrap()
+        });
+        let theirs = b"theirs from another computer";
+        {
+            let mut disk = mounted.disk.0.lock().unwrap();
+            disk.put("disk:/a.txt", Some(theirs));
+        }
+        let cached = mounted.cache.path().join("disk:/a.txt");
+        eventually(|| {
+            mounted.poll();
+            fs::read(&cached).is_ok_and(|content| content == theirs)
+        });
+        saves_again(&mounted.path("a.txt"));
+        eventually(|| mounted.remote().len() == 2);
+        assert!(mounted.remote().contains(&file("disk:/a.txt", theirs)));
+    }
+}
+
+fn append(path: &Path) {
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(b" again").unwrap();
+}
+
+fn replace(path: &Path) {
+    fs::write(path, b"mine again").unwrap();
+}
+
+#[test]
+fn replacing_a_file_makes_no_conflict() {
+    let mounted = Mounted::new(&[("disk:/a.txt", Some(b"cloud only"))]);
+    mounted.start_worker();
+    for content in [&b"first"[..], b"second", b"third"] {
+        // Partly while the one before is still being uploaded.
+        fs::write(mounted.path("a.txt"), content).unwrap();
+    }
+    eventually(|| mounted.remote() == [file("disk:/a.txt", b"third")]);
+}

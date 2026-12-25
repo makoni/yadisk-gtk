@@ -1329,3 +1329,164 @@ async fn interrupted_update_of_an_own_file_does_not_empty_it() {
     h.settle().await;
     assert_eq!(std::fs::read(h.local("a.txt")).unwrap(), b"version 2");
 }
+
+impl Harness {
+    /// Saves a file the way the FUSE mount does.
+    async fn save(&self, path: &str, content: &[u8]) {
+        let staged = self.cache.path().join("staged");
+        std::fs::write(&staged, content).unwrap();
+        let known = self.index.get_item_by_path(path).await.unwrap();
+        let base = known.and_then(|item| item.last_synced_hash);
+        self.engine
+            .commit_file(path, &staged, base.as_deref())
+            .await
+            .unwrap();
+    }
+
+    fn cached(&self, path: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.cache.path().join(path)).ok()
+    }
+
+    fn has_remote_content(&self, content: &[u8]) -> bool {
+        self.remote()
+            .iter()
+            .any(|(_, found)| found.as_deref() == Some(content))
+    }
+
+    fn remote_rename(&self, from: &str, to: &str) {
+        let mut disk = self.disk.0.lock().unwrap();
+        let entry = disk.entries.remove(from).unwrap();
+        disk.entries.insert(to.to_string(), entry);
+    }
+
+    async fn download_all(&self, paths: &[&str]) {
+        for path in paths {
+            self.engine.keep_offline(path).await.unwrap();
+        }
+        self.work().await;
+    }
+
+    async fn finish(&self) {
+        for _ in 0..3 {
+            self.engine.retry_delayed_now().await.unwrap();
+            self.work().await;
+            self.poll().await;
+        }
+    }
+}
+
+const UPLOAD: &str = "GET /v1/disk/resources/upload";
+
+#[tokio::test]
+async fn keeping_a_folder_offline_keeps_unsynced_edits() {
+    for status in [403, 503] {
+        let h = Harness::start(&[("disk:/D", None), ("disk:/D/a.txt", Some(b"old"))]).await;
+        h.download_all(&["disk:/D/a.txt"]).await;
+        h.fail(UPLOAD, Some(status));
+        h.save("disk:/D/a.txt", b"edit").await;
+        h.work().await;
+        h.engine.keep_offline("disk:/D").await.unwrap();
+        h.work().await;
+        assert_eq!(h.cached("disk:/D/a.txt").as_deref(), Some(&b"edit"[..]));
+        h.fail(UPLOAD, None);
+        // A rejected upload is repeated only on request.
+        h.engine.keep_offline("disk:/D").await.unwrap();
+        h.finish().await;
+        assert!(h.has_remote_content(b"edit"), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn remote_rename_over_an_unsynced_edit_keeps_both() {
+    let h = Harness::start(&[("disk:/a.txt", Some(b"A")), ("disk:/b.txt", Some(b"B"))]).await;
+    h.download_all(&["disk:/a.txt", "disk:/b.txt"]).await;
+    h.fail(UPLOAD, Some(503));
+    h.save("disk:/a.txt", b"edit of a").await;
+    h.save("disk:/b.txt", b"edit of b").await;
+    h.work().await;
+    h.remote_rename("disk:/b.txt", "disk:/a.txt");
+    h.poll().await;
+    h.fail(UPLOAD, None);
+    h.finish().await;
+    assert!(h.has_remote_content(b"edit of a"));
+    assert!(h.has_remote_content(b"edit of b"));
+    assert!(h.has_remote_content(b"B"));
+}
+
+#[tokio::test]
+async fn names_swapped_in_the_cloud_do_not_mix_up_contents() {
+    for edited in [false, true] {
+        let h = Harness::start(&[("disk:/a.txt", Some(b"A")), ("disk:/b.txt", Some(b"B"))]).await;
+        h.download_all(&["disk:/a.txt", "disk:/b.txt"]).await;
+        if edited {
+            h.fail(UPLOAD, Some(503));
+            h.save("disk:/a.txt", b"edit").await;
+            h.work().await;
+        }
+        h.remote_rename("disk:/a.txt", "disk:/t");
+        h.remote_rename("disk:/b.txt", "disk:/a.txt");
+        h.remote_rename("disk:/t", "disk:/b.txt");
+        h.poll().await;
+        let moved: &[u8] = if edited { b"edit" } else { b"A" };
+        assert_eq!(h.cached("disk:/b.txt").as_deref(), Some(moved));
+        assert_eq!(h.cached("disk:/a.txt").as_deref(), Some(&b"B"[..]));
+        h.fail(UPLOAD, None);
+        h.finish().await;
+        assert_eq!(
+            h.remote(),
+            [file("disk:/a.txt", b"B"), file("disk:/b.txt", moved)]
+        );
+        assert_eq!(h.cached("disk:/b.txt").as_deref(), Some(moved));
+    }
+}
+
+#[tokio::test]
+async fn restart_does_not_delete_what_the_scan_leaves_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::start(&[
+        ("disk:/keep.txt", Some(b"K")),
+        ("disk:/notes~", Some(b"N")),
+        ("disk:/Old~", None),
+        ("disk:/Old~/a.txt", Some(b"A")),
+        ("disk:/Docs", None),
+        ("disk:/Docs/a.txt", Some(b"A")),
+        ("disk:/linked.txt", Some(b"L")),
+    ])
+    .await;
+    h.watcher = None;
+    let docs = h.local("Docs");
+    let mode = |mode| std::fs::set_permissions(&docs, std::fs::Permissions::from_mode(mode));
+    std::fs::remove_file(h.local("linked.txt")).unwrap();
+    std::os::unix::fs::symlink("keep.txt", h.local("linked.txt")).unwrap();
+    mode(0o000).unwrap();
+    h.engine.recover_after_restart().await.unwrap();
+    h.apply_offline_changes().await;
+    h.work().await;
+    mode(0o755).unwrap();
+    assert_eq!(h.remote_trash(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn mount_does_not_hide_files_that_cannot_be_synchronized() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"A"))]).await;
+    let name = std::ffi::OsStr::from_bytes(b"\xcf\xf0.txt");
+    std::fs::write(h.sync.path().join(name), b"only copy").unwrap();
+    h.settle().await;
+    let folder = folder(&h).with_mount(true);
+    folder.in_sync.store(true, Ordering::SeqCst);
+    let refused = folder.prepare_for_mount(&h.engine).await.unwrap_err();
+    assert!(refused.to_string().contains("cannot be synchronized"));
+}
+
+#[test]
+fn mount_path_is_spelled_like_the_kernel_does() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("real/Disk")).unwrap();
+    std::os::unix::fs::symlink("real", root.join("parent")).unwrap();
+    std::os::unix::fs::symlink("real/Disk", root.join("link")).unwrap();
+    for spelled in ["real/Disk", "real/Disk/", "parent/Disk", "link", "link/"] {
+        assert_eq!(real_mount_path(&root.join(spelled)), root.join("real/Disk"));
+    }
+}
