@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -124,6 +124,8 @@ pub struct SyncEngine {
     /// Grows whenever a rename changes the index or reaches the server. A remote
     /// listing fetched under an older value describes the old paths.
     structure_epoch: AtomicU64,
+    /// Whether content that is not kept offline may be removed again.
+    evicts_cache: AtomicBool,
 }
 
 struct RunningOp {
@@ -194,6 +196,8 @@ pub enum PathDisplayState {
     /// Aggregated view for a path that has both cached and cloud-only
     /// descendants. This is not persisted as a `FileState`.
     Partial,
+    /// Downloaded because it was opened. The cache may remove it at any time.
+    Temporary,
 }
 
 impl PathDisplayState {
@@ -302,6 +306,7 @@ impl SyncEngine {
             quiescing: AtomicU64::new(0),
             finished_ops: Mutex::new(HashMap::new()),
             structure_epoch: AtomicU64::new(0),
+            evicts_cache: AtomicBool::new(false),
         }
     }
 

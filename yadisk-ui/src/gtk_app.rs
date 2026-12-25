@@ -20,8 +20,7 @@ use crate::integration_control::{
 };
 use crate::service_control::{
     ServiceAction, auto_import_oauth_credentials, configure_oauth_credentials,
-    oauth_credentials_configured, query_daemon_service_status, recent_daemon_journal,
-    run_service_action,
+    query_daemon_service_status, recent_daemon_journal, run_service_action,
 };
 use crate::ui_model::UiModel;
 use yadisk_integrations::components::is_flatpak;
@@ -666,7 +665,10 @@ fn wire_actions(
         let widgets = Rc::clone(&widgets);
         let window = window.clone();
         let stack = stack.clone();
-        button.connect_clicked(move |_| {
+        button.connect_clicked(move |button| {
+            // A second click would start another sign-in.
+            button.set_sensitive(false);
+            let button = button.clone();
             let widgets = Rc::clone(&widgets);
             let window = window.clone();
             let stack = stack.clone();
@@ -676,7 +678,8 @@ fn wire_actions(
                         Ok(url) => AuthStartOutcome::AuthUrl(url),
                         Err(err) => {
                             let mut message = err.to_string();
-                            if !oauth_credentials_configured()
+                            // Anything else has nothing to do with the keys.
+                            if auth_env_missing_error(&message)
                                 && auto_import_oauth_credentials().unwrap_or(false)
                             {
                                 match ControlClient::start_auth_with_retry() {
@@ -684,7 +687,7 @@ fn wire_actions(
                                     Err(retry_err) => message = retry_err.to_string(),
                                 }
                             }
-                            if auth_env_missing_error(&message) || !oauth_credentials_configured() {
+                            if auth_env_missing_error(&message) {
                                 AuthStartOutcome::CredentialsPrompt(message)
                             } else {
                                 AuthStartOutcome::ErrorDialog(message)
@@ -693,6 +696,7 @@ fn wire_actions(
                     }
                 },
                 move |outcome| {
+                    button.set_sensitive(true);
                     match outcome {
                         AuthStartOutcome::AuthUrl(url) => {
                             open_browser_url(&url);
@@ -724,13 +728,7 @@ fn wire_actions(
             );
         });
     }
-    connect_background_action(stack, ACTION_AUTH_CANCEL, &widgets, window, || {
-        match ControlClient::connect() {
-            Ok(client) => client.cancel_auth(),
-            // There is nothing to cancel.
-            Err(_) => Ok(()),
-        }
-    });
+    connect_background_action(stack, ACTION_AUTH_CANCEL, &widgets, window, cancel_auth);
     if let Some(button) = find_button(stack, ACTION_LOGOUT) {
         let widgets = Rc::clone(&widgets);
         let window = window.clone();
@@ -750,7 +748,7 @@ fn wire_actions(
             dialog.connect_response(None, move |dialog, response| {
                 dialog.hide();
                 if response == "logout" {
-                    run_background_action(&widgets_for_response, &window, || {
+                    run_background_action(&widgets_for_response, &window, None, || {
                         ControlClient::connect_or_start()?.logout()
                     });
                 }
@@ -1010,6 +1008,14 @@ fn wire_actions(
     }
 }
 
+fn cancel_auth() -> Result<()> {
+    match ControlClient::connect() {
+        Ok(client) => client.cancel_auth(),
+        // There is nothing to cancel.
+        Err(_) => Ok(()),
+    }
+}
+
 fn connect_background_action<F>(
     stack: &gtk4::Stack,
     button_name: &str,
@@ -1024,22 +1030,32 @@ fn connect_background_action<F>(
     };
     let widgets = Rc::clone(widgets);
     let window = window.clone();
-    button.connect_clicked(move |_| run_background_action(&widgets, &window, action.clone()));
+    button.connect_clicked(move |button| {
+        run_background_action(&widgets, &window, Some(button), action.clone());
+    });
 }
 
-/// Shows an error if the action fails.
+/// Shows an error if the action fails. The button cannot be used meanwhile.
 fn run_background_action<F>(
     widgets: &Rc<Widgets>,
     window: &libadwaita::ApplicationWindow,
+    button: Option<&gtk4::Button>,
     action: F,
 ) where
     F: FnOnce() -> Result<()> + Send + 'static,
 {
     let widgets = Rc::clone(widgets);
     let window = window.clone();
+    let button = button.cloned();
+    if let Some(button) = &button {
+        button.set_sensitive(false);
+    }
     spawn_blocking(
         move || action().map_err(|err| format!("{err:#}")),
         move |result| {
+            if let Some(button) = button {
+                button.set_sensitive(true);
+            }
             if let Err(message) = result {
                 show_text_dialog(&window, tr("Action failed").as_str(), &message);
             }
@@ -1148,6 +1164,7 @@ fn prompt_auth_code_dialog_with_initial(
         code: initial_code,
     }));
 
+    let is_answered = Cell::new(false);
     let entry_for_response = entry.clone();
     let auth_url_for_response = auth_url.clone();
     let stack_for_response = stack.clone();
@@ -1164,9 +1181,14 @@ fn prompt_auth_code_dialog_with_initial(
     dialog.connect_response(move |dialog, response| match response {
         gtk4::ResponseType::Accept => {
             let code = entry_for_response.text().trim().to_string();
+            if code.is_empty() {
+                entry_for_response.grab_focus();
+                return;
+            }
+            is_answered.set(true);
             dialog.close();
             set_transient_dialog_state(None);
-            if !code.is_empty() {
+            {
                 let w = Rc::clone(&widgets);
                 let stack = stack_for_response.clone();
                 let window = window_for_response.clone();
@@ -1207,18 +1229,21 @@ fn prompt_auth_code_dialog_with_initial(
                         refresh_ui_async(&w);
                     },
                 );
-            } else {
-                refresh_ui_async(&widgets);
             }
         }
         gtk4::ResponseType::Other(1) => {
             open_browser_url(&auth_url_for_response);
         }
-        _ => {
+        // Closing the dialog emits this as well, also after a code was submitted.
+        _ if !is_answered.replace(true) => {
             dialog.close();
-            set_transient_dialog_state(None);
-            refresh_ui_async(&widgets);
+            // Not when the window is rebuilt, which brings the dialog back.
+            if window_for_response.is_visible() {
+                set_transient_dialog_state(None);
+                run_background_action(&widgets, &window_for_response, None, cancel_auth);
+            }
         }
+        _ => {}
     });
     dialog.present();
 }
@@ -1718,7 +1743,7 @@ fn apply_action_visibility(widgets: &Widgets, model: &UiModel) {
         }
         AuthActionState::Unknown => {
             widgets.auth_start_button.set_visible(true);
-            widgets.auth_cancel_button.set_visible(true);
+            widgets.auth_cancel_button.set_visible(false);
             widgets.auth_logout_button.set_visible(true);
         }
     }

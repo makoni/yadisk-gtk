@@ -72,18 +72,30 @@ impl PortalTokenStore {
         payload.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
         payload.extend_from_slice(&ciphertext);
 
+        // Never leaves a damaged file behind: the refresh token in it cannot be
+        // obtained again.
+        let temp = self
+            .cipher_path
+            .with_extension(format!("{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&temp);
         let mut opts = OpenOptions::new();
-        opts.create(true).truncate(true).write(true);
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(&self.cipher_path)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-
-        Ok(())
+        let written = opts
+            .open(&temp)
+            .and_then(|mut file| {
+                file.write_all(&payload)?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(&temp, &self.cipher_path));
+        if written.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        Ok(written?)
     }
 
     pub fn get_token(&self) -> Result<String, PortalStoreError> {
@@ -192,6 +204,9 @@ mod tests {
         let token = store.get_token().unwrap();
         assert_eq!(token, "example-token");
         assert!(store.has_token());
+        store.save_token("second-token").unwrap();
+        assert_eq!(store.get_token().unwrap(), "second-token");
+        assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 1);
         store.delete_token().unwrap();
         assert!(!store.has_token());
     }

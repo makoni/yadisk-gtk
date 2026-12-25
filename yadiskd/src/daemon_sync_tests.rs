@@ -925,6 +925,72 @@ async fn display_states_agree_with_the_state_of_each_path() {
     assert_eq!(state("disk:/Mixed/Full"), PathDisplayState::Cached);
 }
 
+#[tokio::test]
+async fn opened_file_is_offline_only_after_the_user_asks_for_it() {
+    use crate::sync::engine::PathDisplayState;
+    let mut h = Harness::start(&[("disk:/D", None), ("disk:/D/a.txt", Some(b"A"))]).await;
+    h.engine.enqueue_download("disk:/D/a.txt").await.unwrap();
+    h.settle().await;
+    assert!(h.engine.set_evicts_cache(true));
+    assert!(!h.engine.set_evicts_cache(true));
+    for (pin, expected) in [
+        (false, PathDisplayState::Temporary),
+        (true, PathDisplayState::Cached),
+    ] {
+        if pin {
+            h.disk.0.lock().unwrap().log.clear();
+            h.engine.keep_offline("disk:/D/a.txt").await.unwrap();
+            h.settle().await;
+            let log = h.disk.0.lock().unwrap().log.clone();
+            assert!(
+                !log.iter().any(|line| line.contains("/download")),
+                "{log:?}"
+            );
+        }
+        for path in ["disk:/D", "disk:/D/a.txt"] {
+            assert_eq!(h.engine.state_for_path(path).await.unwrap(), Some(expected));
+        }
+    }
+}
+
+#[tokio::test]
+async fn retrying_a_folder_downloads_only_what_has_failed() {
+    use crate::sync::engine::PathDisplayState;
+    let mut h = Harness::start(&[
+        ("disk:/D", None),
+        ("disk:/D/a.txt", Some(b"A")),
+        ("disk:/D/b.txt", Some(b"B")),
+    ])
+    .await;
+    h.fail("/download", Some(404));
+    h.engine.enqueue_download("disk:/D/a.txt").await.unwrap();
+    h.settle().await;
+    let state = |path| h.engine.state_for_path(path);
+    assert_eq!(
+        state("disk:/D").await.unwrap(),
+        Some(PathDisplayState::Error)
+    );
+    h.fail("/download", None);
+    h.engine.retry_path("disk:/D").await.unwrap();
+    h.settle().await;
+    let state = |path| h.engine.state_for_path(path);
+    assert_eq!(
+        state("disk:/D/a.txt").await.unwrap(),
+        Some(PathDisplayState::Cached)
+    );
+    assert_eq!(
+        state("disk:/D/b.txt").await.unwrap(),
+        Some(PathDisplayState::CloudOnly)
+    );
+    // Nothing is left to repeat.
+    h.engine.retry_path("disk:/D").await.unwrap();
+    h.settle().await;
+    assert_eq!(
+        h.engine.state_for_path("disk:/D/b.txt").await.unwrap(),
+        Some(PathDisplayState::CloudOnly)
+    );
+}
+
 fn folder(h: &Harness) -> SyncFolder {
     SyncFolder::new(
         h.sync.path().to_path_buf(),

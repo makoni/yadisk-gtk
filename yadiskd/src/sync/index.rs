@@ -112,6 +112,7 @@ pub struct TreeEntry {
     pub item: ItemRecord,
     pub state: Option<FileState>,
     pub dirty: bool,
+    pub pinned: bool,
     pub local: Option<LocalFile>,
 }
 

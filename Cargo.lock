@@ -4196,10 +4196,8 @@ name = "yadisk-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "dbus-secret-service-keyring-store",
  "dirs",
  "gtk4",
- "keyring-core",
  "libadwaita",
  "serde",
  "serde_json",

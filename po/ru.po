@@ -180,9 +180,6 @@ msgstr "FUSE helper"
 msgid "Failed"
 msgstr "Сбой"
 
-msgid "Failed to access keyring entry"
-msgstr "Не удалось получить доступ к записи keyring"
-
 msgid "Failed to build diagnostics report:"
 msgstr "Не удалось собрать диагностический отчёт:"
 
@@ -191,9 +188,6 @@ msgstr "Не удалось собрать логи демона:"
 
 msgid "Failed to export support bundle:"
 msgstr "Не удалось экспортировать support bundle:"
-
-msgid "Failed to read keyring token"
-msgstr "Не удалось прочитать токен из keyring"
 
 msgid "Failed to submit verification code:"
 msgstr "Не удалось отправить verification code:"
@@ -375,12 +369,6 @@ msgstr "Сохранить и повторить"
 msgid "Saved token found"
 msgstr "Сохранённый токен найден"
 
-msgid "Saved token found in keyring"
-msgstr "Сохранённый токен найден в keyring"
-
-msgid "Saved token found in portal storage"
-msgstr "Сохранённый токен найден в portal storage"
-
 msgid "Saved support bundle to:"
 msgstr "Support bundle сохранён в:"
 
@@ -474,12 +462,6 @@ msgstr "Служба синхронизации ещё не перешла в а
 msgid "Token is missing"
 msgstr "Токен отсутствует"
 
-msgid "Token is missing in keyring"
-msgstr "Токен отсутствует в keyring"
-
-msgid "Token is missing in portal storage"
-msgstr "Токен отсутствует в portal storage"
-
 msgid "Token removed"
 msgstr "Токен удалён"
 
@@ -495,9 +477,6 @@ msgstr "Неизвестно"
 msgid "Use Guided Install by default to follow safe host setup steps without elevated automatic actions."
 msgstr "По умолчанию используйте пошаговую установку, чтобы выполнить безопасные шаги настройки host-системы без автоматических действий с повышенными правами."
 
-msgid "Use Show diagnostics when reporting issues so service and integration state is captured in one snapshot."
-msgstr "Используйте «Показать диагностику» при сообщении о проблемах, чтобы состояние сервиса и интеграции попало в один снимок."
-
 msgid "Use Start when setting up for the first time, Restart after config changes, and Stop only for troubleshooting."
 msgstr "Используйте «Запустить» при первой настройке, «Перезапустить» после изменений конфигурации, а «Остановить» — только для диагностики."
 
@@ -509,9 +488,6 @@ msgstr "Добро пожаловать"
 
 msgid "Worker loop (ms)"
 msgstr "Цикл worker (мс)"
-
-msgid "YADISK_TOKEN environment variable is set"
-msgstr "Переменная окружения YADISK_TOKEN установлена"
 
 msgid "Yes"
 msgstr "Да"
@@ -617,3 +593,30 @@ msgstr "Изменения в папке замечаются с задержк�
 
 msgid "Some files cannot be stored in the folder. The service log tells which."
 msgstr "Некоторые файлы не удаётся сохранить в папке. Какие именно, видно в журнале службы."
+
+msgid "Downloaded temporarily"
+msgstr "Скачано временно"
+
+msgid "Make Available Offline"
+msgstr "Сделать доступным офлайн"
+
+msgid "Could not complete: {action}"
+msgstr "Не удалось выполнить: {action}"
+
+msgid "and {count} more"
+msgstr "и ещё {count}"
+
+msgid "there are changes that are not uploaded yet"
+msgstr "есть изменения, которые ещё не загружены на Диск"
+
+msgid "the file is not known to the sync service yet"
+msgstr "служба синхронизации ещё не знает об этом файле"
+
+msgid "the sync service is not running"
+msgstr "служба синхронизации не запущена"
+
+msgid "the sync service reported an error"
+msgstr "служба синхронизации сообщила об ошибке"
+
+msgid "Start the sync service to see the account."
+msgstr "Запустите службу синхронизации, чтобы увидеть аккаунт."

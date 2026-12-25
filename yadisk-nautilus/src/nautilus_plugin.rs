@@ -360,10 +360,15 @@ unsafe extern "C" fn menu_item_activate_cb(_item: *mut NautilusMenuItem, user_da
                 return;
             }
         };
+        let mut failures = Vec::new();
         for path in remote_paths {
             if let Err(err) = client.perform_action(&path, action) {
                 eprintln!("[yadisk-nautilus] action {action:?} failed for {path}: {err}");
+                failures.push((path, err));
             }
+        }
+        if let Err(err) = client.show_failure(action, &failures) {
+            eprintln!("[yadisk-nautilus] failed to show a notification: {err}");
         }
     });
 }

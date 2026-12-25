@@ -21,6 +21,9 @@ pub struct OAuthState {
     pub scope: Option<String>,
     #[serde(default)]
     pub token_type: Option<String>,
+    /// When the server issued the token. Unknown for tokens of older versions.
+    #[serde(default)]
+    pub obtained_at: Option<i64>,
 }
 
 impl OAuthState {
@@ -31,6 +34,7 @@ impl OAuthState {
             expires_at: None,
             scope: None,
             token_type: None,
+            obtained_at: None,
         }
     }
 
@@ -43,6 +47,7 @@ impl OAuthState {
                 .map(|ttl| now_unix().saturating_add(ttl as i64)),
             scope: token.scope.clone(),
             token_type: Some(token.token_type.clone()),
+            obtained_at: Some(now_unix()),
         }
     }
 }

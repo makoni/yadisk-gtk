@@ -32,6 +32,7 @@ pub enum PathState {
     Syncing,
     Error,
     Partial,
+    Temporary,
 }
 
 impl PathState {
@@ -42,6 +43,7 @@ impl PathState {
             PathState::Syncing => "syncing",
             PathState::Error => "error",
             PathState::Partial => "partial",
+            PathState::Temporary => "temporary",
         }
     }
 }
@@ -157,6 +159,7 @@ impl SyncDbusService {
             PathDisplayState::Syncing => PathState::Syncing,
             PathDisplayState::Error => PathState::Error,
             PathDisplayState::Partial => PathState::Partial,
+            PathDisplayState::Temporary => PathState::Temporary,
         }
     }
 
@@ -661,6 +664,7 @@ impl ControlDbusService {
                 "auth session is not started; call StartAuth first".to_string(),
             )
         })?;
+        // The code works only once, so any failure ends the sign-in.
         let token = match auth_session
             .oauth_client
             .exchange_code(
@@ -672,29 +676,48 @@ impl ControlDbusService {
         {
             Ok(token) => token,
             Err(err) => {
-                self.set_auth_override("error", &err.to_string()).await;
+                self.finish_auth_session("error", &err.to_string()).await;
                 return Err(zbus::fdo::Error::Failed(format!(
                     "authorization failed: {err}"
                 )));
             }
         };
 
-        let storage = TokenStorage::new()
-            .await
-            .map_err(|err| zbus::fdo::Error::Failed(format!("token storage error: {err}")))?;
+        let is_current = |session: &Option<AuthSession>| {
+            session
+                .as_ref()
+                .is_some_and(|session| session.code_verifier == auth_session.code_verifier)
+        };
+        if !is_current(&*self.auth_session.read().await) {
+            return Err(zbus::fdo::Error::Failed(
+                "the sign-in was cancelled".to_string(),
+            ));
+        }
+
         let state = OAuthState::from_oauth_token(&token);
-        let saved = match &self.backend {
-            Some(engine) => engine
+        let saved = match (TokenStorage::new().await, &self.backend) {
+            (Ok(storage), Some(engine)) => engine
                 .sign_in(state, Arc::new(storage))
                 .await
                 .map_err(|err| err.to_string()),
-            None => storage
+            (Ok(storage), None) => storage
                 .save_oauth_state(&state)
                 .map_err(|err| err.to_string()),
+            (Err(err), _) => Err(err.to_string()),
         };
-        saved.map_err(|err| zbus::fdo::Error::Failed(format!("failed to save token: {err}")))?;
-        self.finish_auth_session("authorized", "token saved").await;
-        Ok(())
+        match saved {
+            Ok(()) => {
+                self.finish_auth_session("authorized", "token saved").await;
+                Ok(())
+            }
+            Err(err) => {
+                self.finish_auth_session("error", "token was not saved")
+                    .await;
+                Err(zbus::fdo::Error::Failed(format!(
+                    "failed to save token: {err}"
+                )))
+            }
+        }
     }
 
     /// Stops the daemon. A systemd unit is not started again after this.

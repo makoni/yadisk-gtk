@@ -489,6 +489,7 @@ async fn retries_once_after_unauthorized_with_refreshed_token() {
             expires_at: Some(i64::MAX),
             scope: Some("disk:read".into()),
             token_type: Some("bearer".into()),
+            obtained_at: Some(i64::MAX),
         },
         Some(oauth_client),
     );

@@ -16,7 +16,7 @@ This project is open source under the `MIT` license. See [`LICENSE`](LICENSE).
 
 - **Folder** (`~/Yandex Disk`): a FUSE mount with everything that is in the cloud. Files are
   downloaded when they are opened, changes are uploaded in the background.
-- **Offline files**: *Download* in Files keeps a file or folder on the computer. Other opened files
+- **Offline files**: *Make Available Offline* in Files keeps a file or folder on the computer. Other opened files
   are removed from the cache when it grows over 2 GB, the longest unused first.
 - **Files (Nautilus) extension**: state emblems and context menu actions.
 - **Sidebar entry in Files** through libcloudproviders, if the distribution builds Files with it
@@ -223,7 +223,7 @@ nautilus -q
 bash packaging/host/nautilus-extension-smoke.sh     # checks the extension and D-Bus
 ```
 
-Then in Files: the menu of a file has *Download*, *Remove Offline Copy* and *Retry Sync*, emblems
+Then in Files: the menu of a file has *Make Available Offline*, *Remove Offline Copy* and *Retry Sync*, emblems
 show the state, and a double click opens the real content.
 
 ## Settings

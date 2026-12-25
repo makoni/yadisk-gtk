@@ -150,7 +150,7 @@ async fn load_saved_token() -> SavedToken {
 /// Keeps trying to read the saved token while the storage is unavailable. The
 /// growing delay is there because every attempt may ask to unlock the keyring.
 async fn wait_for_token_storage(engine: Arc<SyncEngine>, shutdown: CancellationToken) {
-    let mut delay = Duration::from_secs(5);
+    let mut delay = Duration::from_secs(30);
     while engine.auth_status() == AuthStatus::StorageUnavailable {
         if sleep_or_shutdown(&shutdown, delay).await {
             return;
@@ -443,7 +443,8 @@ async fn should_skip_local_upload_event(
     };
     match state {
         crate::sync::engine::PathDisplayState::CloudOnly => meta.len() == 0,
-        crate::sync::engine::PathDisplayState::Cached => {
+        crate::sync::engine::PathDisplayState::Cached
+        | crate::sync::engine::PathDisplayState::Temporary => {
             let Ok(cache_path) = crate::sync::paths::cache_path_for(cache_root, path) else {
                 return false;
             };

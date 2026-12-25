@@ -10,6 +10,7 @@ use crate::settings::SettingsSnapshot;
 use yadisk_integrations::components::IntegrationStatus;
 
 const SUPPORT_BUNDLE_PREFIX: &str = "yadisk-support";
+const BUNDLE_WARNING: &str = "Attention: the journal contains names of your files and folders. Check them before you publish this file.";
 
 #[derive(Debug, Serialize)]
 pub struct DiagnosticsReport {
@@ -112,16 +113,44 @@ fn support_bundle_text(
 ) -> Result<String> {
     let diagnostics = diagnostics_report_json(control, service, integrations, settings)?;
     Ok(format!(
-        "Yadisk GTK support bundle\ngenerated_at_unix={generated_at_unix}\n\n=== diagnostics ===\n{diagnostics}\n\n=== yadiskd journal ===\n{daemon_logs}\n"
+        "Yadisk GTK support bundle\ngenerated_at_unix={generated_at_unix}\n{BUNDLE_WARNING}\n\n=== diagnostics ===\n{diagnostics}\n\n=== yadiskd journal ===\n{}\n",
+        redact_links(daemon_logs)
     ))
 }
 
 fn write_support_bundle(path: &Path, content: String) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, content)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(content.as_bytes())?;
     Ok(())
+}
+
+/// Keeps only the server of every link. Older versions of the daemon logged
+/// signed links, which give access to the file without a password.
+pub fn redact_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme) = rest.find("://") {
+        let host = scheme + 3;
+        let is_end = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '<' | '>');
+        let end = rest[host..].find(is_end).map_or(rest.len(), |at| host + at);
+        let path = rest[host..end].find(['/', '?', '#']);
+        out.push_str(&rest[..path.map_or(end, |at| host + at)]);
+        if path.is_some() {
+            out.push_str("/…");
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn support_bundle_export_path(
@@ -177,6 +206,25 @@ mod tests {
         assert!(content.contains("\"service_state\": \"active\""));
         assert!(content.contains("=== yadiskd journal ==="));
         assert!(content.contains("host yadiskd[1]: started"));
+    }
+
+    #[test]
+    fn links_are_reduced_to_the_server() {
+        assert_eq!(
+            redact_links("a (https://up1.disk.yandex.net:443/upload/x?sign=1): b http://h c"),
+            "a (https://up1.disk.yandex.net:443/…): b http://h c"
+        );
+    }
+
+    #[test]
+    fn support_bundle_is_readable_only_for_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("yadisk-bundle-{}", std::process::id()));
+        write_support_bundle(&path, "x".to_string()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(write_support_bundle(&path, "y".to_string()).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

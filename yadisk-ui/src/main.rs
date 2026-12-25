@@ -15,8 +15,7 @@ use control_client::ControlClient;
 use diagnostics::print_diagnostics_report;
 use integration_control::{guided_install_instructions, run_auto_install};
 use service_control::{
-    ServiceAction, auto_import_oauth_credentials, configure_oauth_credentials,
-    oauth_credentials_configured, run_service_action,
+    ServiceAction, auto_import_oauth_credentials, configure_oauth_credentials, run_service_action,
 };
 use settings::read_settings_snapshot;
 use ui_model::{UiModel, UiStatus};
@@ -207,14 +206,13 @@ fn start_auth_via_control() -> anyhow::Result<()> {
     let url = match ControlClient::start_auth_with_retry() {
         Ok(url) => url,
         Err(err) => {
-            if !oauth_credentials_configured() && auto_import_oauth_credentials()? {
-                ControlClient::start_auth_with_retry()?
-            } else if auth_env_missing_error(&err.to_string()) || !oauth_credentials_configured() {
-                configure_oauth_credentials_from_stdin()?;
-                ControlClient::start_auth_with_retry()?
-            } else {
+            if !auth_env_missing_error(&err.to_string()) {
                 return Err(err);
             }
+            if !auto_import_oauth_credentials()? {
+                configure_oauth_credentials_from_stdin()?;
+            }
+            ControlClient::start_auth_with_retry()?
         }
     };
     println!("Open this URL in your browser:\n{url}");
