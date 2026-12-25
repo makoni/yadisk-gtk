@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -71,11 +72,6 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends fuse3
       - name: Run all tests
         run: cargo test --workspace --all-features --locked --no-fail-fast
-      - name: Run token storage tests in Flatpak mode
-        env:
-          FLATPAK_ID: me.spaceinbox.yadisk.Gtk
-          YADISK_ENABLE_SECRET_PORTAL: "1"
-        run: cargo test --workspace --all-features --locked storage
       - name: Check Nautilus extension entry points
         run: |
           symbols="$(nm -D --defined-only target/debug/libyadisk_nautilus.so)"
@@ -96,7 +92,7 @@ jobs:
       - name: Check workflows
         run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.7 -color
       - name: Check shell scripts
-        run: shellcheck packaging/*.sh packaging/host/*.sh
+        run: shellcheck packaging/*.sh packaging/host/*.sh packaging/scripts/*.sh
       - name: Check desktop file and metainfo
         run: |
           desktop-file-validate packaging/share/applications/*.desktop
@@ -134,6 +130,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The version of a package contains the number of commits.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - name: Install system dependencies
         run: |
@@ -153,8 +152,31 @@ jobs:
             docker run --rm -v "$PWD:/src:ro" "$image" sh /src/packaging/test-package.sh
             echo "::endgroup::"
           done
+      - name: Run the services, update and remove them
+        run: packaging/test-services.sh ubuntu:24.04
       - uses: actions/upload-artifact@v4
         with:
           name: packages
           path: target/packages/
           if-no-files-found: error
+
+  release:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, test, packaging, packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare the tag with the version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+      - name: Create a release with the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes packages/*

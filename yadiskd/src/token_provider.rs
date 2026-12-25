@@ -19,7 +19,13 @@ pub enum TokenProviderError {
     #[error("oauth refresh failed: {0}")]
     OAuth(#[from] OAuthError),
     #[error("failed to save token: {0}")]
-    Storage(#[from] StorageError),
+    Storage(Box<StorageError>),
+}
+
+impl From<StorageError> for TokenProviderError {
+    fn from(err: StorageError) -> Self {
+        Self::Storage(Box::new(err))
+    }
 }
 
 impl TokenProviderError {

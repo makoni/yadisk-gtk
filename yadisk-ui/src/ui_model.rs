@@ -192,7 +192,7 @@ fn detect_local_auth_state() -> (UiStatus, String) {
 }
 
 fn keyring_entry() -> Result<Entry, KeyringError> {
-    keyring::use_native_store(true)?;
+    keyring_core::set_default_store(dbus_secret_service_keyring_store::Store::new()?);
     Entry::new(KEYRING_SERVICE, TOKEN_KEY)
 }
 

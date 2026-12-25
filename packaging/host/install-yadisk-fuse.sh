@@ -41,4 +41,8 @@ if [[ ! -e "${unit_dir}/yadisk-fuse.service" ]]; then
   install -D -m 0644 packaging/systemd/yadisk-fuse.service "${unit_dir}/yadisk-fuse.service"
   systemctl --user daemon-reload || true
 fi
+# Also for a unit of yadiskd that does not mention the mount. `enable` does the
+# same, but needs a user session.
+mkdir -p "${unit_dir}/yadiskd.service.wants"
+ln -sfn ../yadisk-fuse.service "${unit_dir}/yadiskd.service.wants/yadisk-fuse.service"
 echo "[install] the mount starts together with yadiskd.service"

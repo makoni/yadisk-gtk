@@ -1,0 +1,53 @@
+name: Weekly checks
+
+# What depends on the outside world or takes long, so that it does not hold up
+# unrelated pull requests.
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  pull_request:
+    paths:
+      - Cargo.lock
+      - packaging/flatpak/**
+      - .github/workflows/weekly.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Known vulnerabilities
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+
+  flatpak:
+    name: Build the Flatpak
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install flatpak-builder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      - name: Build
+        run: |
+          flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse \
+            --install --force-clean "$RUNNER_TEMP/flatpak" \
+            packaging/flatpak/me.spaceinbox.yadisk.Gtk.json
+      - name: Start the programs
+        run: |
+          flatpak run --user --command=yadiskd me.spaceinbox.yadisk.Gtk --help
+          flatpak run --user --command=yadisk-ui me.spaceinbox.yadisk.Gtk --check-integrations

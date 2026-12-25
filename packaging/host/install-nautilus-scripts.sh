@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-target_dir="${HOME}/.local/share/nautilus/scripts"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "${repo_root}"
+
+target_dir="${XDG_DATA_HOME:-$HOME/.local/share}/nautilus/scripts"
 mkdir -p "${target_dir}"
 
 install -m 0755 packaging/host/nautilus-save-offline.sh \

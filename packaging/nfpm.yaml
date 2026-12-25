@@ -3,6 +3,7 @@ name: yadisk-gtk
 arch: ${PACKAGE_ARCH}
 platform: linux
 version: ${PACKAGE_VERSION}
+version_schema: none
 section: net
 priority: optional
 maintainer: yadisk-gtk contributors <yadisk-gtk@users.noreply.github.com>
@@ -13,7 +14,15 @@ description: |
 homepage: https://github.com/makoni/yadisk-gtk
 license: MIT
 
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh
+
 contents:
+  # Also starts the mount if an older unit in ~/.config replaces ours.
+  - src: /usr/lib/systemd/user/yadisk-fuse.service
+    dst: /usr/lib/systemd/user/yadiskd.service.wants/yadisk-fuse.service
+    type: symlink
   - src: target/packaging/root
     dst: /
     type: tree
@@ -25,6 +34,15 @@ contents:
     packager: rpm
   - src: LICENSE
     dst: /usr/share/licenses/yadisk-gtk/LICENSE
+    packager: archlinux
+  - src: target/packaging/THIRD-PARTY-LICENSES
+    dst: /usr/share/doc/yadisk-gtk/THIRD-PARTY-LICENSES
+    packager: deb
+  - src: target/packaging/THIRD-PARTY-LICENSES
+    dst: /usr/share/licenses/yadisk-gtk/THIRD-PARTY-LICENSES
+    packager: rpm
+  - src: target/packaging/THIRD-PARTY-LICENSES
+    dst: /usr/share/licenses/yadisk-gtk/THIRD-PARTY-LICENSES
     packager: archlinux
   # Every distribution loads extensions of Files from its own folder.
   - src: target/packaging/libyadisk_nautilus.so

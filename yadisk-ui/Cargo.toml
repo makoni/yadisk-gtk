@@ -1,8 +1,10 @@
 [package]
 name = "yadisk-ui"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["gtk-ui"]
@@ -14,7 +16,7 @@ dirs = "6.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 zbus = { version = "5.15.0", default-features = false, features = ["blocking-api", "tokio"] }
-keyring = "4.0.1"
+dbus-secret-service-keyring-store = { version = "1.0.0", features = ["crypto-rust", "vendored"] }
 keyring-core = "1.0.0"
 yadisk-integrations = { path = "../yadisk-integrations" }
 gtk4 = { version = "0.11.3", optional = true }

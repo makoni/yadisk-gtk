@@ -226,10 +226,17 @@ pub fn auto_import_oauth_credentials() -> Result<bool> {
 /// it belongs to a package, to the install script or to the user.
 fn ensure_user_service() -> Result<()> {
     let known = Command::new("systemctl")
-        .args(["--user", "cat", USER_SERVICE_NAME])
+        .args(["--user", "show", "--property=LoadState", USER_SERVICE_NAME])
         .output()
-        .context("failed to run systemctl --user cat")?;
-    if known.status.success() {
+        .context("failed to run systemctl --user show")?;
+    // Without systemd nobody knows whether there is a unit, and a new one would
+    // take precedence over that of the package.
+    anyhow::ensure!(
+        known.status.success(),
+        "systemd is not available for this user: {}",
+        command_output(&known)
+    );
+    if String::from_utf8_lossy(&known.stdout).trim() != "LoadState=not-found" {
         return Ok(());
     }
     let unit_path = dirs::config_dir()
@@ -318,7 +325,11 @@ fn oauth_from_process_env() -> Option<(String, String, Option<String>)> {
 
 fn dotenv_candidate_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
+    // An application started from the desktop runs in the home folder, whose
+    // `.env` may belong to anything.
+    if let Ok(cwd) = std::env::current_dir()
+        && Some(&cwd) != dirs::home_dir().as_ref()
+    {
         paths.push(cwd.join(".env"));
     }
     if let Some(source_env) = source_root().map(|root| root.join(".env"))
