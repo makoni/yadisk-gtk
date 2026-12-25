@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,8 @@ mod fake_disk;
 struct Direct {
     engine: Arc<SyncEngine>,
     runtime: tokio::runtime::Handle,
-    /// How many answers to `commit_file` get lost although the work is done.
-    lost_answers: Arc<AtomicU32>,
+    /// The next answer to `commit_file` gets lost although the work is done.
+    loses_answer: Arc<AtomicBool>,
     is_down: Arc<AtomicBool>,
 }
 
@@ -38,12 +38,7 @@ impl Daemon for Direct {
         anyhow::ensure!(!self.is_down.load(Ordering::SeqCst), "no daemon");
         self.runtime
             .block_on(self.engine.commit_file(path, staged, base))?;
-        let lost = self
-            .lost_answers
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            });
-        anyhow::ensure!(lost.is_err(), "timeout");
+        anyhow::ensure!(!self.loses_answer.swap(false, Ordering::SeqCst), "timeout");
         Ok(())
     }
 
@@ -69,7 +64,7 @@ struct Mounted {
     save_all: Box<dyn Fn() + Sync>,
     runtime: Runtime,
     index: IndexStore,
-    lost_answers: Arc<AtomicU32>,
+    loses_answer: Arc<AtomicBool>,
     is_down: Arc<AtomicBool>,
     _server: MockServer,
 }
@@ -114,7 +109,7 @@ impl Mounted {
             save_all: Box::new(|| {}),
             runtime,
             index,
-            lost_answers: Arc::default(),
+            loses_answer: Arc::default(),
             is_down: Arc::default(),
             _server: server,
         };
@@ -127,7 +122,7 @@ impl Mounted {
         let daemon = Direct {
             engine: Arc::clone(&self.engine),
             runtime: self.runtime.handle().clone(),
-            lost_answers: Arc::clone(&self.lost_answers),
+            loses_answer: Arc::clone(&self.loses_answer),
             is_down: Arc::clone(&self.is_down),
         };
         let fs = YadiskFs::new(
@@ -740,7 +735,7 @@ fn lost_answer_to_a_save_does_not_break_the_file() {
     let mounted = Mounted::new(&[]);
     mounted.start_worker();
     let path = mounted.path("a.txt");
-    mounted.lost_answers.store(1, Ordering::SeqCst);
+    mounted.loses_answer.store(true, Ordering::SeqCst);
     let mut open = fs::File::create(&path).unwrap();
     open.write_all(b"first").unwrap();
     let _ = close_file(open.try_clone().unwrap());
