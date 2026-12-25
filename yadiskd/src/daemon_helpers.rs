@@ -50,9 +50,12 @@ fn is_network_unavailable_error(err: &EngineError) -> bool {
         EngineError::Transfer(crate::sync::transfer::TransferError::Request(req)) => {
             req.is_connect() || req.is_timeout()
         }
-        EngineError::TokenProvider(TokenProviderError::OAuth(
-            yadisk_core::OAuthError::Request(req),
-        )) => req.is_connect() || req.is_timeout(),
+        EngineError::TokenProvider(err) => match &**err {
+            TokenProviderError::OAuth(yadisk_core::OAuthError::Request(req)) => {
+                req.is_connect() || req.is_timeout()
+            }
+            _ => false,
+        },
         _ => false,
     }
 }

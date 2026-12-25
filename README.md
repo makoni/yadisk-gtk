@@ -50,7 +50,7 @@ Only the daemon changes the index and talks to Yandex Disk.
 
 ## Requirements
 
-- Rust 1.92+
+- Rust 1.94+
 - GTK 4 and libadwaita development files (for `yadisk-ui`)
 - D-Bus development files, a running session bus and systemd
 - `fuse3` for the mount
@@ -165,8 +165,8 @@ bash packaging/host/install-nautilus-extension.sh
 nautilus -q
 ```
 
-`install-nautilus-extension.sh` по умолчанию ставит расширение в активный `extensiondir`, который Nautilus сообщает через `pkg-config`.
-На этой системе это системный каталог `/usr/lib/x86_64-linux-gnu/nautilus/extensions-4`, поэтому для установки могут понадобиться `pkexec` или `sudo`. Нестандартный путь можно задать через `YADISK_NAUTILUS_EXT_DIR`.
+It goes to the folder that Files reports through `pkg-config`, usually a system one, so the script may
+ask for the administrator password.
 
 What it provides in Files (Nautilus):
 - state emblems (`cloud_only` / `cached` / `syncing` / `error`)
@@ -193,79 +193,38 @@ For custom/non-standard extension path, set:
 export YADISK_NAUTILUS_EXT_DIR=/path/to/nautilus/extensions-4
 ```
 
-## On-demand open by double click (FUSE mode)
+## The mount
 
-Чтобы double click сразу открывал реальный контент (а не 0-byte placeholder), используйте FUSE mount:
+`install-app.sh` and the packages install it, and it starts and stops together with
+`yadiskd.service`. To update only this part from source:
 
 ```bash
-# 1) установка (ставит пакет fuse3, если его нет)
-bash packaging/host/install-yadisk-fuse.sh
-
-# 2) монтирование сейчас и при каждом входе
-systemctl --user enable --now yadisk-fuse.service
+bash packaging/host/install-yadisk-fuse.sh   # also installs fuse3 if it is missing
+systemctl --user restart yadiskd.service
 ```
 
-- Чтение файла скачивает его и ждёт окончания загрузки, остальные запросы при этом не блокируются.
-- Все изменения выполняет демон, поэтому он должен быть запущен.
-- Перед монтированием демон очищает папку синхронизации: скачанные копии остаются в кэше. Если в папке есть ещё не загруженные в облако файлы, монтирование не начнётся.
-- Через 30 секунд после остановки монтирования демон снова заполняет обычную папку.
-- Владелец, права и время изменения не сохраняются, ссылки не поддерживаются.
+- Reading a file downloads it and waits, other requests go on meanwhile.
+- All changes are made by the daemon.
+- Before mounting, the daemon empties the sync folder: downloaded copies stay in the cache. If
+  there are files that are not uploaded yet, they are uploaded first.
+- Owner, permissions and modification time are not saved. Links are not supported.
+- Changes that could not be saved when the mount was stopped come back as `name (recovered …)`.
 
-## Локальное e2e тестирование (daemon + Nautilus + FUSE)
-
-```bash
-# 0) зависимости для host integration
-sudo apt install -y libnautilus-extension-dev fuse3 pkg-config
-
-# 1) проверка workspace
-cargo fmt --all
-cargo build --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-
-# 2) запуск демона (выберите один вариант auth)
-YADISK_TOKEN=<token> cargo run -p yadiskd
-# или:
-export YADISK_CLIENT_ID=<client_id>
-export YADISK_CLIENT_SECRET=<client_secret>
-cargo run -p yadiskd
-```
-
-В отдельном терминале:
+## Trying a build from source
 
 ```bash
-# 3) установка/обновление Nautilus extension
-bash packaging/host/install-nautilus-extension.sh
+sudo apt install -y libnautilus-extension-dev libgtk-4-dev libadwaita-1-dev libdbus-1-dev fuse3 pkg-config
 
-# 4) перезагрузка Nautilus для подхвата новой .so
+bash packaging/host/install-app.sh                  # daemon, mount and application
+bash packaging/host/install-nautilus-extension.sh   # extension for Files
 nautilus -q
-nautilus "$HOME/Yandex Disk"
 
-# 5) smoke-проверка расширения и D-Bus
-bash packaging/host/nautilus-extension-smoke.sh
+~/.local/bin/yadisk-ui                              # sign in and start the service
+bash packaging/host/nautilus-extension-smoke.sh     # checks the extension and D-Bus
 ```
 
-Для double click on-demand download через FUSE:
-
-```bash
-# 6) установка/обновление FUSE helper
-bash packaging/host/install-yadisk-fuse.sh
-
-# 7) запуск mount
-systemctl --user start yadisk-fuse.service
-```
-
-Проверки в Nautilus:
-- контекстное меню: `Download`, `Remove Offline Copy`, `Retry Sync`
-- эмблемы состояния (монохромные symbolic)
-- после `Download` размер файла становится реальным
-- в FUSE-режиме double click открывает реальный контент (а не 0-byte placeholder)
-
-Быстрый dev-цикл после изменений extension:
-
-```bash
-bash packaging/host/install-nautilus-extension.sh && nautilus -q
-```
+Then in Files: the menu of a file has *Download*, *Remove Offline Copy* and *Retry Sync*, emblems
+show the state, and a double click opens the real content.
 
 ## Settings
 
@@ -283,8 +242,23 @@ Every CI run builds packages, see the `packages` artifact of the
 [CI workflow](https://github.com/makoni/yadisk-gtk/actions/workflows/ci.yml). They contain
 everything: daemon, application, mount and the Files extension.
 
-If you used `install-app.sh` before, remove `~/.config/systemd/user/yadiskd.service` and
-`~/.local/bin/yadisk*`. Otherwise these older files are used instead of the package.
+If you used `install-app.sh` before, run `bash packaging/host/uninstall-app.sh` first. Otherwise its
+files in `~/.local/bin` and `~/.config/systemd/user` are used instead of the package.
+
+Installing a newer package restarts the running services. To remove everything:
+
+```bash
+sudo apt remove yadisk-gtk      # or: sudo dnf remove, sudo pacman -R
+```
+
+This stops the services. Your settings in `~/.config/yadisk-gtk`, the index in
+`~/.local/share/yadisk-gtk` and the cache in `~/.cache/yadisk-gtk` stay. Before you delete the cache,
+make sure that everything is uploaded: with a mount it has the only copy of new changes.
+
+### Releases
+
+Packages built between releases have versions like `0.1.0+123.gabcdef12`. To release, set `version` in
+the workspace `Cargo.toml`, merge it and push the tag `v<version>`: the CI publishes the packages.
 
 ### Flatpak
 

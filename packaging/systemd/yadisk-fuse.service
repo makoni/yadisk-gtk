@@ -12,3 +12,6 @@ Type=simple
 ExecStart=%h/.local/bin/yadisk-fuse
 Restart=on-failure
 RestartSec=5
+
+[Install]
+WantedBy=yadiskd.service

@@ -172,7 +172,7 @@ impl TokenStorage {
 }
 
 fn keyring_entry() -> Result<Entry, StorageError> {
-    keyring::use_native_store(true)?;
+    keyring_core::set_default_store(dbus_secret_service_keyring_store::Store::new()?);
     Ok(Entry::new(KEYRING_SERVICE, TOKEN_KEY)?)
 }
 

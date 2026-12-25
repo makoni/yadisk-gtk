@@ -813,6 +813,9 @@ fn changes_the_daemon_did_not_take_come_back_after_a_restart() {
     mounted.start_worker();
     assert_eq!(fs::read(mounted.path("report.txt")).unwrap(), b"old");
     mounted.wait_for_uploads();
+    // Before the first write: a process started by another test closes its copy
+    // of the file, which saves it.
+    mounted.is_down.store(true, Ordering::SeqCst);
     let mut report = fs::OpenOptions::new()
         .append(true)
         .open(mounted.path("report.txt"))
@@ -821,7 +824,6 @@ fn changes_the_daemon_did_not_take_come_back_after_a_restart() {
     let mut deleted = fs::File::create(mounted.path("deleted.txt")).unwrap();
     deleted.write_all(b"unwanted").unwrap();
     fs::remove_file(mounted.path("deleted.txt")).unwrap();
-    mounted.is_down.store(true, Ordering::SeqCst);
     let stopped = mounted.unmount();
     drop((report, deleted));
     // The kernel may also report that the connection was aborted.

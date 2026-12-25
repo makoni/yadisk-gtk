@@ -66,7 +66,13 @@ pub enum EngineError {
     #[error("the server did not tell the account")]
     UnknownAccount,
     #[error("token provider error: {0}")]
-    TokenProvider(#[from] TokenProviderError),
+    TokenProvider(Box<TokenProviderError>),
+}
+
+impl From<TokenProviderError> for EngineError {
+    fn from(err: TokenProviderError) -> Self {
+        Self::TokenProvider(Box::new(err))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

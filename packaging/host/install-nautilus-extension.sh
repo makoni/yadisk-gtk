@@ -16,7 +16,7 @@ run_privileged() {
   return 127
 }
 
-target_so="target/release/libyadisk_nautilus.so"
+target_so="$(realpath -m "${CARGO_TARGET_DIR:-target}")/release/libyadisk_nautilus.so"
 icon_src_dir="${repo_root}/packaging/icons/hicolor/scalable/emblems"
 icon_dst_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/emblems"
 if [[ -n "${YADISK_NAUTILUS_EXT_DIR:-}" ]]; then
@@ -42,7 +42,7 @@ fi
 if [[ ! -w "${ext_dir}" ]]; then
   if command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1; then
     echo "[install] extension dir requires root permissions: ${ext_dir}"
-    run_privileged install -D -m 0755 "${repo_root}/${target_so}" "${ext_dir}/libyadisk_nautilus.so"
+    run_privileged install -D -m 0755 "${target_so}" "${ext_dir}/libyadisk_nautilus.so"
     echo "[install] installed with elevated privileges: ${ext_dir}/libyadisk_nautilus.so"
     echo "[install] dependency note: install libnautilus-extension(-dev) for GNOME Files 49"
     echo "[install] restart Nautilus: nautilus -q"

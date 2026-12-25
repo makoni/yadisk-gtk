@@ -49,7 +49,10 @@ async fn logout_running_daemon() -> anyhow::Result<bool> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    // Only for development. An installed daemon would read `~/.env`, which may
+    // belong to anything.
+    #[cfg(debug_assertions)]
+    dotenvy::from_path(std::path::Path::new(".env")).ok();
     // systemd reads this file as well, but nobody does it in Flatpak.
     if let Some(dir) = dirs::config_dir() {
         dotenvy::from_path(dir.join("yadisk-gtk/oauth.env")).ok();

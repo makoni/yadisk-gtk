@@ -35,10 +35,13 @@ impl IntegrationStatus {
             nautilus_extension_installed: nautilus_extension_dir()
                 .join(NAUTILUS_LIB_NAME)
                 .is_file(),
-            fuse_helper_installed: find_program(FUSE_BIN_NAME).is_some()
-                && user_unit_dirs()
-                    .iter()
-                    .any(|dir| dir.join(FUSE_UNIT_NAME).is_file()),
+            fuse_helper_installed: user_unit_dirs()
+                .iter()
+                .map(|dir| dir.join(FUSE_UNIT_NAME))
+                // Only the first unit counts for systemd, even if its program is
+                // gone.
+                .find(|unit| unit.is_file())
+                .is_some_and(|unit| unit_starts_existing_program(&unit)),
             emblems_installed: data_dirs()
                 .iter()
                 .any(|dir| dir.join(EMBLEM_DIR).join(EMBLEM_NAME).is_file()),
@@ -143,6 +146,32 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// Older versions leave units for programs that have been removed since.
+fn unit_starts_existing_program(unit: &Path) -> bool {
+    let Ok(content) = std::fs::read_to_string(unit) else {
+        return false;
+    };
+    let Some(command) = content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("ExecStart="))
+    else {
+        return false;
+    };
+    let program = match command.trim().strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next(),
+        None => command.split_whitespace().next(),
+    };
+    let home = dirs::home_dir().unwrap_or_default();
+    program.is_some_and(|program| {
+        Path::new(
+            &program
+                .replace("%h", &home.to_string_lossy())
+                .replace("%%", "%"),
+        )
+        .is_file()
+    })
+}
+
 pub fn user_unit_dirs() -> Vec<PathBuf> {
     [dirs::config_dir(), dirs::data_dir()]
         .into_iter()
@@ -180,6 +209,20 @@ mod tests {
         status.nautilus_extension_installed = true;
         status.emblems_installed = true;
         assert_eq!(status.summary_state(), "ok");
+    }
+
+    #[test]
+    fn unit_of_a_removed_program_does_not_count() {
+        let unit = std::env::temp_dir().join(format!("yadisk-unit-{}", std::process::id()));
+        for (command, expected) in [
+            ("/bin/sh", true),
+            ("\"/bin/sh\" -c true", true),
+            ("%h/no-such-program", false),
+        ] {
+            std::fs::write(&unit, format!("[Service]\nExecStart={command}\n")).unwrap();
+            assert_eq!(unit_starts_existing_program(&unit), expected, "{command}");
+        }
+        std::fs::remove_file(unit).unwrap();
     }
 
     #[test]

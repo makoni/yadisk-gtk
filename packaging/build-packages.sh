@@ -32,13 +32,21 @@ sed 's|^Exec=.*|Exec=/usr/bin/yadiskd|' packaging/dbus/me.spaceinbox.yadisk.Sync
 (cd packaging/share && find . -type f -exec install -D -m 0644 {} "${repo_root}/${root}/share/{}" \;)
 (cd packaging/icons && find . -type f -exec install -D -m 0644 {} "${repo_root}/${root}/share/icons/{}" \;)
 
+python3 packaging/collect-licenses.py >"${stage}/THIRD-PARTY-LICENSES"
+
 case "$(uname -m)" in
   x86_64) PACKAGE_ARCH=amd64 ;;
   aarch64) PACKAGE_ARCH=arm64 ;;
   *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
-version="$(sed -n 's/^version = "\(.*\)"$/\1/p' yadiskd/Cargo.toml | head -n 1)"
-PACKAGE_VERSION="${PACKAGE_VERSION:-${version}}"
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+# Every build between releases replaces the one before.
+if [[ -z "${PACKAGE_VERSION:-}" ]]; then
+  PACKAGE_VERSION="${version}"
+  if [[ "$(git describe --exact-match --match 'v*' 2>/dev/null)" != "v${version}" ]]; then
+    PACKAGE_VERSION+="+$(git rev-list --count HEAD).g$(git rev-parse --short=8 HEAD)"
+  fi
+fi
 DEB_MULTIARCH="$(uname -m)-linux-gnu"
 GLIBC_VERSION="$(objdump -T "${root}"/bin/* "${stage}"/*.so \
   | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)"

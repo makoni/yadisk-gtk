@@ -1,8 +1,10 @@
 [package]
 name = "yadiskd"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 libc = "0.2.186"
@@ -12,7 +14,7 @@ ashpd = { version = "0.13.11", default-features = false, features = ["secret", "
 base64 = "0.22"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["std"] }
 dirs = "6.0"
-keyring = "4.0.1"
+dbus-secret-service-keyring-store = { version = "1.0.0", features = ["crypto-rust", "vendored"] }
 keyring-core = "1.0.0"
 rand = "0.10.1"
 reqwest = { version = "0.13.4", features = ["rustls", "stream"] }
