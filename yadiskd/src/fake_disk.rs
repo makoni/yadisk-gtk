@@ -99,6 +99,13 @@ impl FakeDisk {
                 if moved.is_empty() {
                     return not_found;
                 }
+                let is_taken = disk.entries.contains_key(&path) && query["overwrite"] != "true";
+                if !disk.has_parent(&path) || is_taken {
+                    return ResponseTemplate::new(409);
+                }
+                for old in disk.subtree(&path) {
+                    disk.entries.remove(&old);
+                }
                 for old in moved {
                     let entry = disk.entries.remove(&old).unwrap();
                     disk.entries.insert(old.replacen(from, &path, 1), entry);

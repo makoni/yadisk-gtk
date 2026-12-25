@@ -362,14 +362,15 @@ async fn list_directory_all_pages_to_total() {
         .and(path("/v1/disk/resources"))
         .and(query_param("path", "/Docs"))
         .and(query_param("limit", "2"))
-        .and(query_param("offset", "2"))
+        .and(query_param("offset", "1"))
         .and(query_param("fields", "name,path,type"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "_embedded": {
                 "limit": 2,
-                "offset": 2,
+                "offset": 1,
                 "total": 3,
                 "items": [
+                    {"path": "/Docs/B.txt", "name": "B.txt", "type": "file"},
                     {"path": "/Docs/C.txt", "name": "C.txt", "type": "file"}
                 ]
             }
@@ -575,4 +576,31 @@ async fn base_url_with_path_prefix_is_preserved() {
     let client = YadiskClient::with_base_url(&base, "test-token").unwrap();
     let info = client.get_disk_info().await.unwrap();
     assert_eq!(info.total_space, 500);
+}
+
+#[tokio::test]
+async fn listing_is_repeated_if_the_folder_changes_between_pages() {
+    let server = MockServer::start().await;
+    let page = |offset: &str, items: &[&str], times: u64| {
+        let items: Vec<_> = items
+            .iter()
+            .map(|name| json!({"path": format!("/{name}"), "name": name, "type": "file"}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(query_param("offset", offset))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "_embedded": {"limit": 2, "offset": 0, "total": 3, "items": items}
+            })))
+            .up_to_n_times(times)
+            .mount(&server)
+    };
+    page("0", &["a", "b"], 1).await;
+    // "a" is deleted here, so "c" moves to the first page.
+    page("1", &["c", "d"], 1).await;
+    page("0", &["b", "c"], 1).await;
+    page("1", &["c", "d"], 1).await;
+    let client = YadiskClient::with_base_url(&server.uri(), "test-token").unwrap();
+    let items = client.list_directory_all("/", 2, None).await.unwrap();
+    let names: Vec<_> = items.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(names, ["b", "c", "d"]);
 }

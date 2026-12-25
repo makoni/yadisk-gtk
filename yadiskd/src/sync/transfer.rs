@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::paths::PARTIAL_COPY_PREFIX;
 use futures_util::StreamExt;
 use md5::Context;
 use reqwest::Client;
@@ -254,14 +255,12 @@ impl Default for TransferClient {
     }
 }
 
+/// No name a user may have, and not longer than allowed for any file name.
 fn partial_path(target: &Path) -> PathBuf {
-    target.with_extension(format!(
-        "{}partial",
-        target
-            .extension()
-            .map(|ext| format!("{}.", ext.to_string_lossy()))
-            .unwrap_or_default()
-    ))
+    use std::os::unix::ffi::OsStrExt;
+    let name = target.file_name().unwrap_or_default();
+    let hash = md5::compute(name.as_bytes());
+    target.with_file_name(format!("{PARTIAL_COPY_PREFIX}{hash:x}"))
 }
 
 fn read_limit(name: &str, default: usize) -> usize {

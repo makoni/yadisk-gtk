@@ -38,6 +38,9 @@ impl SyncEngine {
         // paths, and applying it would undo the rename locally.
         let epoch = self.structure_epoch.load(Ordering::SeqCst);
         if self.index.has_pending_move().await? {
+            // The caller learns from this whether the network is there.
+            self.call_with_fresh_client(|client| async move { client.get_disk_info().await })
+                .await?;
             return Ok(SyncDelta::default());
         }
         let listing_started = Instant::now();
@@ -77,6 +80,11 @@ impl SyncEngine {
             .await?;
         let moved_away: HashSet<String> =
             moves.values().map(|moved| moved.from.path.clone()).collect();
+        let moved_folders: Vec<(String, String)> = moves
+            .iter()
+            .filter(|(_, moved)| moved.from.item_type == ItemType::Dir)
+            .map(|(to, moved)| (moved.from.path.clone(), to.clone()))
+            .collect();
 
         for item in &remote_items {
             let moved = moves.remove(&item.path);
@@ -203,6 +211,9 @@ impl SyncEngine {
             }
 
             if input.item_type == ItemType::File {
+                let is_new_version = previous_by_path
+                    .as_ref()
+                    .is_some_and(|previous| previous.hash != input.hash);
                 let remote_changed = match (&record.last_synced_hash, &input.hash) {
                     (Some(synced), Some(remote)) => synced != remote,
                     _ => previous_by_path.is_some_and(|previous| {
@@ -215,8 +226,9 @@ impl SyncEngine {
                 };
                 if remote_changed
                     && let Some(state) = self.index.get_state(record.id).await?
-                    && matches!(state.state, FileState::Cached)
                     && !state.dirty
+                    && (matches!(state.state, FileState::Cached)
+                        || matches!(state.state, FileState::Error) && is_new_version)
                 {
                     self.enqueue_download(&item.path).await?;
                     delta.enqueued_downloads += 1;
@@ -228,6 +240,9 @@ impl SyncEngine {
             .expect("finished ops mutex poisoned")
             .retain(|_, finished| *finished >= listing_started);
 
+        let mut gone = Vec::new();
+        let mut needed_folders = HashSet::new();
+        let mut busy_folders = HashSet::new();
         for old in &local_items {
             if path_variants(&old.path)
                 .iter()
@@ -240,6 +255,10 @@ impl SyncEngine {
             {
                 continue;
             }
+            if self.changed_since(&old.path, listing_started) {
+                busy_folders.extend(ancestors(&old.path));
+                continue;
+            }
             // Dropping an item makes the daemon trash its local copy, so keep
             // everything whose content has not reached the cloud yet.
             if let Some(state) = self.index.get_state(old.id).await? {
@@ -247,11 +266,34 @@ impl SyncEngine {
                     old.resource_id.is_none() && !matches!(state.state, FileState::CloudOnly);
                 let has_local_changes = old.item_type == ItemType::File && state.dirty;
                 if never_seen_remotely || has_local_changes {
+                    if !self
+                        .follow_moved_folder(&old.path, &moved_folders, &remote_paths)
+                        .await?
+                    {
+                        needed_folders.extend(ancestors(&old.path));
+                    }
                     continue;
                 }
             }
-            self.index.delete_item_by_path(&old.path).await?;
-            delta.deleted += 1;
+            gone.push(&old.path);
+        }
+        for path in gone {
+            if !needed_folders.contains(path) && !busy_folders.contains(path) {
+                self.index.delete_item_by_path(path).await?;
+                delta.deleted += 1;
+            }
+        }
+        // Deleted in the cloud, but there are changes inside to be uploaded.
+        for folder in needed_folders {
+            if folder.len() > path.trim_end_matches('/').len()
+                && !path_variants(&folder)
+                    .iter()
+                    .any(|folder| remote_paths.contains(folder))
+                && !self.index.has_op(OperationKind::Mkdir, &folder).await?
+                && !self.changed_since(&folder, listing_started)
+            {
+                self.enqueue_mkdir(&folder).await?;
+            }
         }
 
         let pinned_cloud = self
@@ -565,7 +607,17 @@ impl SyncEngine {
 
     async fn enqueue_delete_locked(&self, path: &str) -> Result<i64, EngineError> {
         self.index.delete_ops_for_path(path).await?;
-        self.cancel_transfer(path);
+        self.cancel_transfers_overlapping(&[path]);
+        // Nothing below may be uploaded any more.
+        for entry in self.index.list_tree(path).await? {
+            if paths_overlap(&entry.item.path, path) && !path_variants(path).contains(&entry.item.path)
+            {
+                self.index.delete_ops_for_path(&entry.item.path).await?;
+                if entry.dirty || entry.item.resource_id.is_none() {
+                    self.index.delete_item_by_path(&entry.item.path).await?;
+                }
+            }
+        }
         if let Some(item) = self.index.get_item_by_path(path).await? {
             self.index
                 .set_state(item.id, FileState::Syncing, None, None)
@@ -663,6 +715,15 @@ impl SyncEngine {
                 || source.item_type == ItemType::File
                     && source_state.as_ref().is_some_and(|state| state.dirty));
 
+        // Whatever else has this name in the cloud is not known here yet.
+        let overwrite = self
+            .index
+            .get_item_by_path(to)
+            .await?
+            .is_some_and(|target| target.resource_id.is_some() || target.last_synced_hash.is_some());
+        if never_uploaded && source.item_type == ItemType::Dir {
+            self.redirect_queued_moves(from, to).await?;
+        }
         self.index.relocate_tree(from, to).await?;
         self.structure_epoch.fetch_add(1, Ordering::SeqCst);
 
@@ -671,7 +732,7 @@ impl SyncEngine {
             let payload = serde_json::to_string(&MovePayload {
                 from: from.to_string(),
                 path: to.to_string(),
-                overwrite: true,
+                overwrite,
                 action: default_move_action(),
                 index_relocated: true,
             })
@@ -701,6 +762,39 @@ impl SyncEngine {
             }
         }
         Ok(op_id)
+    }
+
+    /// Moves something that is only here along with its folder, which has got
+    /// another name in the cloud. Returns whether that was possible.
+    async fn follow_moved_folder(
+        &self,
+        path: &str,
+        moved_folders: &[(String, String)],
+        remote_paths: &HashSet<String>,
+    ) -> Result<bool, EngineError> {
+        let below = |from: &str| {
+            path.strip_prefix(from)
+                .filter(|rest| rest.starts_with('/'))
+                .map(str::to_string)
+        };
+        let Some((rest, to)) = moved_folders
+            .iter()
+            .filter_map(|(from, to)| Some((below(from)?, to)))
+            .min_by_key(|(rest, _)| rest.len())
+        else {
+            return Ok(false);
+        };
+        if self.index.get_item_by_path(path).await?.is_none() {
+            // Went along with a folder above it.
+            return Ok(true);
+        }
+        let to = format!("{to}{rest}");
+        if remote_paths.contains(&to) || self.index.get_item_by_path(&to).await?.is_some() {
+            return Ok(false);
+        }
+        self.relocate_cache(path, &to).await;
+        self.index.relocate_tree(path, &to).await?;
+        Ok(true)
     }
 
     /// Finds items that have another path in the cloud. Content whose old path
@@ -836,15 +930,31 @@ impl SyncEngine {
     }
 
     pub async fn evict_path(&self, path: &str) -> Result<(), EngineError> {
+        // Checked first, because `quiesce_paths` interrupts running uploads.
+        let unsynced = |entries: &[TreeEntry]| {
+            entries
+                .iter()
+                .find(|entry| entry.dirty)
+                .map(|entry| EngineError::UnsyncedChanges {
+                    path: entry.item.path.clone(),
+                })
+        };
+        if let Some(err) = unsynced(&self.index.list_tree(path).await?) {
+            return Err(err);
+        }
         let _structure = self.quiesce_paths(&[path]).await;
         if self.index.get_tree_entry(path).await?.is_none() {
             return Err(EngineError::MissingItem(path.to_string()));
         }
         let targets = self.index.list_tree(path).await?;
-        if let Some(unsynced) = targets.iter().find(|entry| entry.dirty) {
-            return Err(EngineError::UnsyncedChanges {
-                path: unsynced.item.path.clone(),
-            });
+        if let Some(err) = unsynced(&targets) {
+            // Changed a moment ago, and the upload may have been interrupted.
+            for entry in targets.iter().filter(|entry| entry.dirty) {
+                if entry.item.item_type == ItemType::File {
+                    self.enqueue_upload(&entry.item.path).await?;
+                }
+            }
+            return Err(err);
         }
         for TreeEntry { item, .. } in targets {
             self.index
@@ -1227,6 +1337,98 @@ impl SyncEngine {
         Ok(true)
     }
 
+    /// Another device has used the new name first. Both stay, as with files that
+    /// were edited on both sides.
+    async fn move_to_conflict_name(
+        &self,
+        op: &Operation,
+        payload: &MovePayload,
+    ) -> Result<(), EngineError> {
+        let _structure = self.structure_lock.lock().await;
+        let taken = payload.path.as_str();
+        let copy = conflict_path(taken, now_unix());
+        let mut is_still_here = true;
+        for later in self.index.list_queued_moves_and_deletes().await? {
+            let Some(mut moved) = move_payload(&later) else {
+                if let Some(path) = relocated_path(&later.path, taken, &copy) {
+                    self.index.rewrite_op(&later, &path, None).await?;
+                    if later.path == taken {
+                        is_still_here = false;
+                        break;
+                    }
+                }
+                continue;
+            };
+            let leaves = moved.from == taken;
+            let from = relocated_path(&moved.from, taken, &copy);
+            let to = relocated_path(&moved.path, taken, &copy).filter(|_| !leaves);
+            if from.is_some() || to.is_some() {
+                moved.from = from.unwrap_or(moved.from);
+                moved.path = to.unwrap_or(moved.path);
+                self.rewrite_move(&later, &moved).await?;
+            }
+            if leaves {
+                is_still_here = false;
+                break;
+            }
+        }
+        if is_still_here {
+            self.relocate_cache(taken, &copy).await;
+            self.index.relocate_tree(taken, &copy).await?;
+        }
+        self.index
+            .record_conflict(taken, &copy, now_unix(), "name-taken")
+            .await?;
+        self.rewrite_move(
+            op,
+            &MovePayload {
+                path: copy,
+                ..payload.clone()
+            },
+        )
+        .await?;
+        self.structure_epoch.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn rewrite_move(&self, op: &Operation, payload: &MovePayload) -> Result<(), EngineError> {
+        let text = serde_json::to_string(payload).map_err(|_| EngineError::OperationFailed)?;
+        Ok(self
+            .index
+            .rewrite_op(op, &payload.path, Some(&text))
+            .await?)
+    }
+
+    /// A folder that is not in the cloud yet gets its new name there at once, so
+    /// what was moved into it has to go to the new name too.
+    async fn redirect_queued_moves(&self, from: &str, to: &str) -> Result<(), EngineError> {
+        let mut concerned = Vec::new();
+        for op in self.index.list_queued_moves_and_deletes().await? {
+            let Some(mut payload) = move_payload(&op) else {
+                if relocated_path(from, &op.path, "").is_some() {
+                    // Before that the name belonged to another folder.
+                    concerned.clear();
+                }
+                continue;
+            };
+            if relocated_path(from, &payload.from, "").is_some() {
+                concerned.clear();
+                continue;
+            }
+            let source = relocated_path(&payload.from, from, to);
+            let target = relocated_path(&payload.path, from, to);
+            if source.is_some() || target.is_some() {
+                payload.from = source.unwrap_or(payload.from);
+                payload.path = target.unwrap_or(payload.path);
+                concerned.push((op, payload));
+            }
+        }
+        for (op, payload) in concerned {
+            self.rewrite_move(&op, &payload).await?;
+        }
+        Ok(())
+    }
+
     async fn run_relocated_move(
         &self,
         op: &Operation,
@@ -1241,6 +1443,10 @@ impl SyncEngine {
             );
             return Ok(true);
         };
+        if matches!(err, EngineError::NameTaken(_)) {
+            self.move_to_conflict_name(op, payload).await?;
+            return Ok(true);
+        }
         if let Some(retry_at) = next_retry_at(&err, op.attempt) {
             self.index.requeue_move(op, retry_at).await?;
             eprintln!(

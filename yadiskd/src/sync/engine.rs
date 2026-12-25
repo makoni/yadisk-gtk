@@ -24,7 +24,7 @@ use super::backoff::Backoff;
 use super::conflict::{self, ConflictDecision, FileMetadata, conflict_path};
 use super::index::{
     ConflictRecord, FileState, IndexError, IndexStore, ItemInput, ItemRecord, ItemType, LocalFile,
-    StateMeta, StateRecord, TreeEntry,
+    StateMeta, StateRecord, TreeEntry, relocated_path,
 };
 use super::local_watcher::LocalEvent;
 use super::paths::{PARTIAL_COPY_PREFIX, PathError, cache_path_for};
@@ -57,6 +57,8 @@ pub enum EngineError {
     UnsupportedLocalEntry { path: String },
     #[error("{path} has changes that are not uploaded yet")]
     UnsyncedChanges { path: String },
+    #[error("the name is already taken in the cloud: {0}")]
+    NameTaken(String),
     #[error("signed in to another account")]
     OtherAccount,
     #[error("the server did not tell the account")]
@@ -142,6 +144,8 @@ const MAX_RETRY_ATTEMPTS: u32 = 5;
 const MAX_RETRY_DELAY_SECS: u64 = 300;
 /// The API returns 20 entries by default.
 const LISTING_PAGE_SIZE: u32 = 1000;
+/// How long the server may take to move or delete a large folder.
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(600);
 const UPLOAD_LIMIT_CACHE_TTL: Duration = Duration::from_secs(300);
 type DiskInfoCache = Option<(DiskInfo, Instant)>;
 
@@ -619,6 +623,12 @@ fn parent_path(path: &str) -> Option<String> {
     })
 }
 
+/// All folders above a path, without the root.
+fn ancestors(path: &str) -> impl Iterator<Item = String> {
+    std::iter::successors(parent_path(path), |path| parent_path(path))
+        .take_while(|path| !path.ends_with('/') && path != "disk:")
+}
+
 fn state_for_path_variant(states: &HashMap<String, FileState>, path: &str) -> Option<FileState> {
     if let Some(state) = states.get(path) {
         return Some(state.clone());
@@ -666,8 +676,9 @@ fn classify_failure(err: &EngineError) -> FailureKind {
     match err {
         EngineError::Api(yadisk_core::YadiskError::Api { status, .. }) => match status.as_u16() {
             507 => FailureKind::Rejected,
-            401 | 408 | 425 | 429 | 500..=599 => FailureKind::RetryUntilDone,
-            409 | 423 => FailureKind::RetryLimited,
+            // 423 also means that the service is read-only for a while.
+            401 | 408 | 423 | 425 | 429 | 500..=599 => FailureKind::RetryUntilDone,
+            409 => FailureKind::RetryLimited,
             _ => FailureKind::Rejected,
         },
         EngineError::Api(yadisk_core::YadiskError::Request(err)) => classify_request_failure(err),

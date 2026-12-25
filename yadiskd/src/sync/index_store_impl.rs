@@ -30,7 +30,9 @@ impl IndexStore {
             // which the scan at the start finds out.
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
-            .pragma("foreign_keys", "ON");
+            .pragma("foreign_keys", "ON")
+            // Unlike the default, paths differ in case.
+            .pragma("case_sensitive_like", "ON");
         let changes = Arc::new(AtomicU64::new(0));
         let counter = Arc::clone(&changes);
         let pool = SqlitePoolOptions::new()
@@ -76,6 +78,9 @@ impl IndexStore {
 
     pub async fn init(&self) -> Result<(), IndexError> {
         sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("PRAGMA case_sensitive_like = ON")
             .execute(&self.pool)
             .await?;
         MIGRATOR.run(&self.pool).await?;
@@ -814,6 +819,55 @@ impl IndexStore {
         self.schedule_retry(op, retry_at).await
     }
 
+    /// Renames and deletions that have not started yet, in their order.
+    pub async fn list_queued_moves_and_deletes(&self) -> Result<Vec<Operation>, IndexError> {
+        let rows = sqlx::query(
+            "SELECT kind, path, payload, attempt, retry_at, priority FROM ops_queue
+             WHERE kind IN ('move', 'delete') AND in_progress = 0 ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(Operation {
+                    kind: parse_operation_kind(&row.try_get::<String, _>("kind")?)?,
+                    path: row.try_get("path")?,
+                    payload: row.try_get("payload")?,
+                    attempt: row.try_get("attempt")?,
+                    retry_at: row.try_get("retry_at")?,
+                    priority: row.try_get("priority")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Changes an operation without losing its place in the queue. It runs again
+    /// if it was running.
+    pub async fn rewrite_op(
+        &self,
+        op: &Operation,
+        path: &str,
+        payload: Option<&str>,
+    ) -> Result<(), IndexError> {
+        let key = if op.kind == OperationKind::Move && op.path != path {
+            self.unique_move_key(path).await?
+        } else {
+            path.to_string()
+        };
+        sqlx::query(
+            "UPDATE OR REPLACE ops_queue
+             SET path = ?1, payload = ?2, in_progress = 0, attempt = 0, retry_at = NULL
+             WHERE kind = ?3 AND path = ?4",
+        )
+        .bind(key)
+        .bind(payload)
+        .bind(operation_kind_as_str(&op.kind))
+        .bind(&op.path)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn unique_move_key(&self, path: &str) -> Result<String, IndexError> {
         let mut key = path.to_string();
         let mut suffix = 0u32;
@@ -856,7 +910,6 @@ impl IndexStore {
         for row in rows {
             let id: i64 = row.try_get("id")?;
             let path: String = row.try_get("path")?;
-            // LIKE ignores ASCII case, paths do not.
             let Some(new_path) = relocated_path(&path, from, to) else {
                 continue;
             };
