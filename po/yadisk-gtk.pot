@@ -182,9 +182,6 @@ msgstr ""
 msgid "Failed to build diagnostics report:"
 msgstr ""
 
-msgid "Failed to collect daemon logs:"
-msgstr ""
-
 msgid "Failed to export support bundle:"
 msgstr ""
 
@@ -384,9 +381,6 @@ msgid "Settings"
 msgstr ""
 
 msgid "Show diagnostics"
-msgstr ""
-
-msgid "Some system files may require administrator privileges."
 msgstr ""
 
 msgid "Start"
@@ -618,4 +612,64 @@ msgid "the sync service reported an error"
 msgstr ""
 
 msgid "Start the sync service to see the account."
+msgstr ""
+
+msgid "Files with problems"
+msgstr ""
+
+msgid "Try All Again"
+msgstr ""
+
+msgid "The sync service did not start. Its log tells the reason."
+msgstr ""
+
+msgid "Could not save the token. Unlock the keyring and sign in again."
+msgstr ""
+
+msgid "The code is wrong or has expired. Start again to get a new one."
+msgstr ""
+
+msgid "The sync service was restarted meanwhile. Start again."
+msgstr ""
+
+msgid "Could not reach the server. Check the connection."
+msgstr ""
+
+msgid "There is not enough space on the Disk"
+msgstr ""
+
+msgid "The file is larger than the Disk accepts"
+msgstr ""
+
+msgid "Links and special files are not supported"
+msgstr ""
+
+msgid "The name is already taken in the cloud"
+msgstr ""
+
+msgid "There is not enough space on this computer"
+msgstr ""
+
+msgid "The file was damaged while downloading"
+msgstr ""
+
+msgid "The connection to the server failed"
+msgstr ""
+
+msgid "The file is no longer in the cloud"
+msgstr ""
+
+msgid "The file cannot be read or written on this computer"
+msgstr ""
+
+msgid "The server did not accept the change"
+msgstr ""
+
+msgid "It will be tried again automatically."
+msgstr ""
+
+msgid "Reading the list of files in the cloud"
+msgstr ""
+
+msgid "This file belongs to an installed package. Remove the package instead:"
 msgstr ""

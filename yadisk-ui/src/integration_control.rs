@@ -85,37 +85,84 @@ pub fn ensure_auto_install_permissions() -> Result<()> {
     );
 }
 
+/// Removes what the install scripts have put there. Files of a package stay.
 pub fn run_auto_uninstall() -> Result<()> {
+    let mut packaged = Vec::new();
     for base in nautilus_extension_dirs() {
-        remove_if_exists(base.join(NAUTILUS_LIB_NAME))?;
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        // Fails if the unit was never installed.
-        let _ = Command::new("systemctl")
-            .args(["--user", "disable", "--now", FUSE_UNIT_NAME])
-            .output();
-        remove_if_exists(home.join(".local/bin").join(FUSE_BIN_NAME))?;
+        let path = base.join(NAUTILUS_LIB_NAME);
+        if path.is_file() && belongs_to_package(&path) {
+            packaged.push(path);
+        } else {
+            remove_if_exists(path)?;
+        }
     }
     if let Some(dir) = dirs::config_dir() {
-        remove_if_exists(dir.join("systemd/user").join(FUSE_UNIT_NAME))?;
+        let unit = dir.join("systemd/user").join(FUSE_UNIT_NAME);
+        // Otherwise the unit of the package would be stopped.
+        if unit.is_file() {
+            let _ = Command::new("systemctl")
+                .args(["--user", "disable", "--now", FUSE_UNIT_NAME])
+                .output();
+        }
+        remove_if_exists(unit)?;
+    }
+    if let Some(home) = dirs::home_dir() {
+        remove_if_exists(home.join(".local/bin").join(FUSE_BIN_NAME))?;
     }
     if let Some(dir) = dirs::data_dir() {
         for icon in ICON_NAMES {
             remove_if_exists(dir.join(EMBLEM_DIR).join(icon))?;
         }
     }
+    if let Some(path) = packaged.first() {
+        anyhow::bail!(
+            "{}\n{}",
+            tr("This file belongs to an installed package. Remove the package instead:"),
+            path.display()
+        );
+    }
     Ok(())
 }
 
+fn belongs_to_package(path: &Path) -> bool {
+    [("dpkg", "-S"), ("rpm", "-qf"), ("pacman", "-Qo")]
+        .iter()
+        .any(|(program, option)| {
+            Command::new(program)
+                .arg(option)
+                .arg(path)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        })
+}
+
 fn run_script(path: PathBuf) -> Result<()> {
-    let status = Command::new("bash")
+    let output = Command::new("bash")
         .arg(&path)
-        .status()
+        .stdin(std::process::Stdio::null())
+        .output()
         .with_context(|| format!("failed to run {}", path.display()))?;
-    if status.success() {
+    let text = [output.stdout, output.stderr]
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .concat();
+    eprint!("{text}");
+    if output.status.success() {
         return Ok(());
     }
-    anyhow::bail!("script failed: {} (status {status})", path.display());
+    anyhow::bail!(
+        "{} ({})\n\n{}",
+        path.display(),
+        output.status,
+        last_lines(&text, 12)
+    );
+}
+
+fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
 }
 
 fn remove_if_exists(path: PathBuf) -> Result<()> {
@@ -194,6 +241,16 @@ fn can_create_probe_file(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_script_tells_the_reason() {
+        let script = std::env::temp_dir().join(format!("yadisk-script-{}", std::process::id()));
+        std::fs::write(&script, "echo start; echo no compiler >&2; exit 3").unwrap();
+        let err = run_script(script.clone()).unwrap_err().to_string();
+        assert!(err.contains("no compiler"), "{err}");
+        std::fs::remove_file(script).unwrap();
+        assert_eq!(last_lines("a\n\nb\nc\n", 2), "b\nc");
+    }
 
     #[test]
     fn source_is_found_from_a_build_in_the_repository() {

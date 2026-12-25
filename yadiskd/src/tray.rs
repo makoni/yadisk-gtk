@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use ksni::TrayMethods;
 use tokio::sync::mpsc;
-use yadisk_integrations::components::is_flatpak;
+use yadisk_integrations::components::{find_program, is_flatpak};
 use yadisk_integrations::i18n::{product_name, sync_with_saved_language, tr};
 use yadisk_integrations::ids::{APP_ID_GTK, DBUS_NAME_SYNC};
 
@@ -172,6 +172,20 @@ fn reap(mut child: std::process::Child) {
     std::thread::spawn(move || child.wait());
 }
 
+/// systemd ends all processes of the service when it restarts, so programs for
+/// the user get a scope of their own.
+fn outside_of_service(program: &Path) -> std::process::Command {
+    let is_service = std::env::var_os("INVOCATION_ID").is_some();
+    if is_service && find_program("systemd-run").is_some() {
+        let mut command = std::process::Command::new("systemd-run");
+        command
+            .args(["--user", "--scope", "--quiet", "--collect", "--"])
+            .arg(program);
+        return command;
+    }
+    std::process::Command::new(program)
+}
+
 fn launch_ui_from_tray() {
     if activate_running_ui_from_tray() {
         return;
@@ -179,11 +193,13 @@ fn launch_ui_from_tray() {
 
     let mut last_error: Option<String> = None;
     for candidate in ui_launch_candidates() {
-        match std::process::Command::new(&candidate).spawn() {
+        // Keeps an absolute path as it is.
+        if find_program(&candidate.to_string_lossy()).is_none() {
+            last_error = Some(format!("launch target not found: {}", candidate.display()));
+            continue;
+        }
+        match outside_of_service(&candidate).spawn() {
             Ok(child) => return reap(child),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                last_error = Some(format!("launch target not found: {}", candidate.display()));
-            }
             Err(err) => {
                 eprintln!(
                     "[yadiskd] warning: failed to launch UI from tray via {}: {err}",
@@ -263,7 +279,7 @@ fn open_sync_root_from_tray() {
         );
         return;
     }
-    match std::process::Command::new("xdg-open").arg(&path).spawn() {
+    match outside_of_service(Path::new("xdg-open")).arg(&path).spawn() {
         Ok(child) => reap(child),
         Err(err) => eprintln!(
             "[yadiskd] warning: failed to open sync root from tray ({}): {err}",

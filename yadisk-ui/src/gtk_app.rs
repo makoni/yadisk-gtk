@@ -13,8 +13,8 @@ use yadisk_integrations::i18n::{apply_language_preference, product_name, tr};
 use yadisk_integrations::ids::APP_ID_GTK;
 use yadisk_integrations::preferences::{LanguagePreference, load_ui_preferences};
 
-use crate::control_client::ControlClient;
-use crate::diagnostics::{diagnostics_report_json, export_support_bundle};
+use crate::control_client::{ControlClient, Problems};
+use crate::diagnostics::{diagnostics_report_json, export_support_bundle, redact_links};
 use crate::integration_control::{
     ensure_auto_install_permissions, guided_install_commands, run_auto_install, run_auto_uninstall,
 };
@@ -22,13 +22,14 @@ use crate::service_control::{
     ServiceAction, auto_import_oauth_credentials, configure_oauth_credentials,
     query_daemon_service_status, recent_daemon_journal, run_service_action,
 };
-use crate::ui_model::UiModel;
+use crate::ui_model::{UiModel, describe_problem, localize_error};
 use yadisk_integrations::components::is_flatpak;
 
 const ACTION_AUTH_START: &str = "action-auth-start";
 const ACTION_AUTH_CANCEL: &str = "action-auth-cancel";
 const ACTION_SWITCH_ACCOUNT: &str = "action-switch-account";
 const ACTION_LOGOUT: &str = "action-logout";
+const ACTION_PROBLEMS_RETRY: &str = "action-problems-retry";
 const ACTION_DAEMON_START: &str = "action-daemon-start";
 const ACTION_DAEMON_STOP: &str = "action-daemon-stop";
 const ACTION_DAEMON_RESTART: &str = "action-daemon-restart";
@@ -109,6 +110,9 @@ struct Widgets {
     account_label: gtk4::Label,
     daemon_badge: gtk4::Label,
     daemon_label: gtk4::Label,
+    problems_card: gtk4::Box,
+    problems_list: gtk4::Box,
+    shown_problems: RefCell<Problems>,
     integration_badge: gtk4::Label,
     integration_label: gtk4::Label,
     integration_commands_box: gtk4::Box,
@@ -219,7 +223,7 @@ fn build_window(app: &libadwaita::Application, start_tab: Option<String>) {
         .application(app)
         .title(product_name())
         .default_width(1060)
-        .default_height(760)
+        .default_height(680)
         .content(&content)
         .build();
     window.add_css_class("app-window");
@@ -318,6 +322,17 @@ fn build_pages(
     daemon_actions.append(&btn_restart);
     daemon_card.append(&daemon_actions);
     sync_content.append(&daemon_card);
+    let problems_card = section_card();
+    problems_card.set_visible(false);
+    problems_card.append(&section_title("Files with problems"));
+    let problems_list = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    problems_card.append(&problems_list);
+    let problems_actions = action_row();
+    let btn_retry = gtk4::Button::with_label(tr("Try All Again").as_str());
+    btn_retry.set_widget_name(ACTION_PROBLEMS_RETRY);
+    problems_actions.append(&btn_retry);
+    problems_card.append(&problems_actions);
+    sync_content.append(&problems_card);
     sync_content.append(&note_card(
         "Service lifecycle",
         "Use Start when setting up for the first time, Restart after config changes, and Stop only for troubleshooting.",
@@ -441,6 +456,9 @@ fn build_pages(
         account_label,
         daemon_badge,
         daemon_label,
+        problems_card,
+        problems_list,
+        shown_problems: RefCell::default(),
         integration_badge,
         integration_label,
         integration_commands_box,
@@ -509,15 +527,14 @@ fn page_box() -> gtk4::Box {
     page
 }
 
-fn page_shell() -> (gtk4::Box, gtk4::Box) {
-    let shell = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+fn page_shell() -> (gtk4::ScrolledWindow, gtk4::Box) {
     let clamp = libadwaita::Clamp::builder()
         .maximum_size(920)
         .tightening_threshold(640)
         .build();
     let content = page_box();
     clamp.set_child(Some(&content));
-    shell.append(&clamp);
+    let shell = gtk4::ScrolledWindow::builder().child(&clamp).build();
     (shell, content)
 }
 
@@ -599,12 +616,18 @@ fn status_badge() -> gtk4::Label {
     label
 }
 
+/// A screen reader does not read placeholders and labels next to a field.
+fn set_accessible_name(widget: &impl IsA<gtk4::Accessible>, name: &str) {
+    widget.update_property(&[gtk4::accessible::Property::Label(name)]);
+}
+
 fn build_language_dropdown() -> gtk4::DropDown {
     let model = gtk4::StringList::new(&[]);
     for label in [tr("System default"), tr("English"), tr("Russian")] {
         model.append(&label);
     }
     let dropdown = gtk4::DropDown::builder().model(&model).build();
+    set_accessible_name(&dropdown, &tr("Language"));
     dropdown.set_selected(language_preference_to_index(
         load_ui_preferences().language_preference,
     ));
@@ -717,7 +740,7 @@ fn wire_actions(
                                 &format!(
                                     "{}\n\n{}\n\n{}",
                                     tr("Could not start authorization."),
-                                    message,
+                                    localize_error(&message),
                                     tr("Check daemon status and try again.")
                                 ),
                             );
@@ -746,7 +769,7 @@ fn wire_actions(
             let widgets_for_response = Rc::clone(&widgets);
             let window = window.clone();
             dialog.connect_response(None, move |dialog, response| {
-                dialog.hide();
+                dialog.set_visible(false);
                 if response == "logout" {
                     run_background_action(&widgets_for_response, &window, None, || {
                         ControlClient::connect_or_start()?.logout()
@@ -772,7 +795,7 @@ fn wire_actions(
             let widgets = Rc::clone(&widgets);
             let window = window.clone();
             dialog.connect_response(Some("switch"), move |dialog, _| {
-                dialog.hide();
+                dialog.set_visible(false);
                 let widgets = Rc::clone(&widgets);
                 let window = window.clone();
                 spawn_blocking(
@@ -813,6 +836,9 @@ fn wire_actions(
             run_service_action(action)
         });
     }
+    connect_background_action(stack, ACTION_PROBLEMS_RETRY, &widgets, window, || {
+        ControlClient::connect()?.retry_problems()
+    });
     if let Some(button) = find_button(stack, ACTION_INTEGRATIONS_CHECK) {
         let widgets = Rc::clone(&widgets);
         button.connect_clicked(move |_| {
@@ -842,7 +868,7 @@ fn wire_actions(
             spawn_blocking(
                 || -> Result<(), String> {
                     ensure_auto_install_permissions().map_err(|e| format!("{}\n\n{e}", tr("Automatic install requires write access to the Nautilus extension directory or administrator privileges.")))?;
-                    run_auto_install().map_err(|e| format!("{}\n{e}", tr("Could not install integration components:")))
+                    run_auto_install().map_err(|e| format!("{}\n{e:#}", tr("Could not install integration components:")))
                 },
                 move |result| {
                     match result {
@@ -890,7 +916,7 @@ fn wire_actions(
                         .borrow_mut()
                         .take();
                 }
-                dialog.hide();
+                dialog.set_visible(false);
                 let widgets = Rc::clone(&widgets_for_response);
                 let window = window_for_response.clone();
                 spawn_blocking(
@@ -903,9 +929,8 @@ fn wire_actions(
                                 &window,
                                 tr("Remove integrations failed").as_str(),
                                 &format!(
-                                    "{}\n{err}\n\n{}",
-                                    tr("Could not remove all integration files:"),
-                                    tr("Some system files may require administrator privileges.")
+                                    "{}\n{err:#}",
+                                    tr("Could not remove all integration files:")
                                 ),
                             );
                             refresh_ui_async(&widgets);
@@ -968,9 +993,9 @@ fn wire_actions(
             spawn_blocking(
                 || -> std::result::Result<std::path::PathBuf, String> {
                     let model = UiModel::collect();
-                    let logs = recent_daemon_journal(400).map_err(|err| {
-                        format!("{}\n{err}", tr("Failed to collect daemon logs:"))
-                    })?;
+                    // The rest is useful without the journal, too.
+                    let logs = recent_daemon_journal(400)
+                        .unwrap_or_else(|err| format!("The journal is not available: {err:#}"));
                     export_support_bundle(
                         model.control.as_ref(),
                         model.service.as_ref(),
@@ -1057,7 +1082,12 @@ fn run_background_action<F>(
                 button.set_sensitive(true);
             }
             if let Err(message) = result {
-                show_text_dialog(&window, tr("Action failed").as_str(), &message);
+                eprintln!("[yadisk-ui] action failed: {message}");
+                show_text_dialog(
+                    &window,
+                    tr("Action failed").as_str(),
+                    &localize_error(&message),
+                );
             }
             refresh_ui_async(&widgets);
         },
@@ -1130,63 +1160,60 @@ fn prompt_auth_code_dialog_with_initial(
     auth_url: String,
     initial_code: String,
 ) {
-    let dialog = gtk4::Dialog::builder()
-        .title(tr("Finish authorization").as_str())
+    let dialog = libadwaita::MessageDialog::builder()
         .modal(true)
         .transient_for(window)
+        .heading(tr("Finish authorization").as_str())
+        .body(
+            tr("Authorize access in your browser, then paste the verification code here.").as_str(),
+        )
         .build();
-    dialog.add_button(
-        tr("Open browser again").as_str(),
-        gtk4::ResponseType::Other(1),
-    );
-    dialog.add_button(tr("Cancel").as_str(), gtk4::ResponseType::Cancel);
-    dialog.add_button(tr("Submit code").as_str(), gtk4::ResponseType::Accept);
-    dialog.set_default_response(gtk4::ResponseType::Accept);
+    dialog.add_response("cancel", tr("Cancel").as_str());
+    dialog.add_response("submit", tr("Submit code").as_str());
+    dialog.set_response_appearance("submit", libadwaita::ResponseAppearance::Suggested);
+    dialog.set_response_enabled("submit", !initial_code.trim().is_empty());
+    dialog.set_default_response(Some("submit"));
+    dialog.set_close_response("cancel");
 
-    let content = dialog.content_area();
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    let message = gtk4::Label::new(Some(
-        tr("Authorize access in your browser, then paste the verification code here.").as_str(),
-    ));
-    message.set_wrap(true);
-    message.set_halign(gtk4::Align::Start);
-    message.set_xalign(0.0);
+    let browser_button = gtk4::Button::with_label(tr("Open browser again").as_str());
+    browser_button.connect_clicked({
+        let auth_url = auth_url.clone();
+        move |_| open_browser_url(&auth_url)
+    });
     let entry = gtk4::Entry::new();
     entry.set_placeholder_text(Some(tr("Paste verification code").as_str()));
+    set_accessible_name(&entry, &tr("Paste verification code"));
     entry.set_activates_default(true);
     entry.set_text(&initial_code);
-    body.append(&message);
     body.append(&entry);
-    content.append(&body);
+    body.append(&browser_button);
+    dialog.set_extra_child(Some(&body));
 
     set_transient_dialog_state(Some(TransientDialogState::AuthCode {
         auth_url: auth_url.clone(),
         code: initial_code,
     }));
 
-    let is_answered = Cell::new(false);
     let entry_for_response = entry.clone();
-    let auth_url_for_response = auth_url.clone();
     let stack_for_response = stack.clone();
     let window_for_response = window.clone();
     entry.connect_changed({
         let auth_url = auth_url.clone();
+        let dialog = dialog.downgrade();
         move |entry| {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.set_response_enabled("submit", !entry.text().trim().is_empty());
+            }
             set_transient_dialog_state(Some(TransientDialogState::AuthCode {
                 auth_url: auth_url.clone(),
                 code: entry.text().to_string(),
             }));
         }
     });
-    dialog.connect_response(move |dialog, response| match response {
-        gtk4::ResponseType::Accept => {
+    dialog.connect_response(None, move |_, response| match response {
+        "submit" => {
             let code = entry_for_response.text().trim().to_string();
-            if code.is_empty() {
-                entry_for_response.grab_focus();
-                return;
-            }
-            is_answered.set(true);
-            dialog.close();
             set_transient_dialog_state(None);
             {
                 let w = Rc::clone(&widgets);
@@ -1220,8 +1247,9 @@ fn prompt_auth_code_dialog_with_initial(
                                     &window,
                                     tr("Authorization failed").as_str(),
                                     &format!(
-                                        "{}\n{msg}",
-                                        tr("Failed to submit verification code:")
+                                        "{}\n{}",
+                                        tr("Failed to submit verification code:"),
+                                        localize_error(&msg)
                                     ),
                                 );
                             }
@@ -1231,17 +1259,10 @@ fn prompt_auth_code_dialog_with_initial(
                 );
             }
         }
-        gtk4::ResponseType::Other(1) => {
-            open_browser_url(&auth_url_for_response);
-        }
-        // Closing the dialog emits this as well, also after a code was submitted.
-        _ if !is_answered.replace(true) => {
-            dialog.close();
-            // Not when the window is rebuilt, which brings the dialog back.
-            if window_for_response.is_visible() {
-                set_transient_dialog_state(None);
-                run_background_action(&widgets, &window_for_response, None, cancel_auth);
-            }
+        // Not when the window is rebuilt, which brings the dialog back.
+        _ if window_for_response.is_visible() => {
+            set_transient_dialog_state(None);
+            run_background_action(&widgets, &window_for_response, None, cancel_auth);
         }
         _ => {}
     });
@@ -1298,7 +1319,7 @@ fn show_text_dialog(window: &libadwaita::ApplicationWindow, title: &str, text: &
     dialog.set_default_response(Some("ok"));
     dialog.set_close_response("ok");
     dialog.connect_response(Some("ok"), |dialog, _| {
-        dialog.hide();
+        dialog.set_visible(false);
     });
     dialog.present();
 }
@@ -1321,7 +1342,7 @@ fn prompt_nautilus_restart_dialog(
     let window_for_response = window.clone();
     dialog.connect_response(None, move |dialog, response| {
         let do_restart = response == "restart";
-        dialog.hide();
+        dialog.set_visible(false);
         let w = Rc::clone(&widgets);
         let window = window_for_response.clone();
         spawn_blocking(
@@ -1356,13 +1377,12 @@ fn restart_nautilus() -> Result<()> {
         anyhow::bail!("nautilus -q exited with status {quit_status}");
     }
     wait_for_nautilus_shutdown(&before)?;
-    let relaunch_status = Command::new("nautilus")
+    // Runs until the user closes Files.
+    let mut files = Command::new("nautilus")
         .arg("--new-window")
-        .status()
+        .spawn()
         .context("failed to relaunch Nautilus after quit")?;
-    if !relaunch_status.success() {
-        anyhow::bail!("nautilus --new-window exited with status {relaunch_status}");
-    }
+    std::thread::spawn(move || files.wait());
     let pid = wait_for_nautilus_restart(&before)?;
     if integration_status.nautilus_extension_installed {
         verify_nautilus_extension_loaded(pid)?;
@@ -1434,7 +1454,7 @@ fn wait_for_nautilus_restart(previous: &BTreeSet<u32>) -> Result<u32> {
 }
 
 fn verify_nautilus_extension_loaded(pid: u32) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         let maps_path = format!("/proc/{pid}/maps");
         if let Ok(maps) = std::fs::read_to_string(&maps_path)
@@ -1471,36 +1491,35 @@ fn prompt_oauth_credentials_dialog_with_initial(
     initial_client_id: &str,
     initial_client_secret: &str,
 ) {
-    let dialog = gtk4::Dialog::builder()
-        .title(tr("OAuth credentials required").as_str())
+    let dialog = libadwaita::MessageDialog::builder()
         .modal(true)
         .transient_for(window)
+        .heading(tr("OAuth credentials required").as_str())
+        .body(format!(
+            "{}\n\n{}",
+            tr("Authorization cannot start because OAuth credentials are missing in daemon service."),
+            tr("Enter Yandex OAuth client id and secret:")
+        ))
         .build();
-    dialog.add_button(tr("Cancel").as_str(), gtk4::ResponseType::Cancel);
-    dialog.add_button(tr("Save and retry").as_str(), gtk4::ResponseType::Accept);
-    dialog.set_default_response(gtk4::ResponseType::Accept);
-    let content = dialog.content_area();
+    dialog.add_response("cancel", tr("Cancel").as_str());
+    dialog.add_response("save", tr("Save and retry").as_str());
+    dialog.set_response_appearance("save", libadwaita::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("save"));
+    dialog.set_close_response("cancel");
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    let message = gtk4::Label::new(Some(&format!(
-        "{}\n\n{}\n\n{}",
-        tr("Authorization cannot start because OAuth credentials are missing in daemon service."),
-        error_message,
-        tr("Enter Yandex OAuth client id and secret:")
-    )));
-    message.set_wrap(true);
-    message.set_halign(gtk4::Align::Start);
-    message.set_xalign(0.0);
     let client_id = gtk4::Entry::new();
     client_id.set_placeholder_text(Some("YADISK_CLIENT_ID"));
+    set_accessible_name(&client_id, "YADISK_CLIENT_ID");
     client_id.set_text(initial_client_id);
     let client_secret = gtk4::Entry::new();
     client_secret.set_placeholder_text(Some("YADISK_CLIENT_SECRET"));
+    set_accessible_name(&client_secret, "YADISK_CLIENT_SECRET");
     client_secret.set_visibility(false);
     client_secret.set_text(initial_client_secret);
-    body.append(&message);
+    client_secret.set_activates_default(true);
     body.append(&client_id);
     body.append(&client_secret);
-    content.append(&body);
+    dialog.set_extra_child(Some(&body));
 
     set_transient_dialog_state(Some(TransientDialogState::OAuthCredentials {
         error_message: error_message.to_string(),
@@ -1534,11 +1553,10 @@ fn prompt_oauth_credentials_dialog_with_initial(
             }));
         }
     });
-    dialog.connect_response(move |dialog, response| {
-        if response == gtk4::ResponseType::Accept {
+    dialog.connect_response(None, move |_, response| {
+        if response == "save" {
             let id = client_id_for_response.text().trim().to_string();
             let secret = client_secret_for_response.text().trim().to_string();
-            dialog.close();
             set_transient_dialog_state(None);
             let w = Rc::clone(&widgets);
             let window = window_for_response.clone();
@@ -1567,8 +1585,7 @@ fn prompt_oauth_credentials_dialog_with_initial(
                     refresh_ui_async(&w);
                 },
             );
-        } else {
-            dialog.close();
+        } else if window_for_response.is_visible() {
             set_transient_dialog_state(None);
         }
     });
@@ -1587,6 +1604,7 @@ fn apply_model(widgets: &Widgets, model: &UiModel) {
     update_badge(&widgets.integration_badge, model.integration_status);
     widgets.account_label.set_text(&model.auth_summary);
     widgets.daemon_label.set_text(&model.daemon_summary);
+    show_problems(widgets, &model.problems);
     if let Some(commands) = widgets.integration_guided_commands.borrow().as_ref() {
         widgets
             .integration_label
@@ -1637,6 +1655,42 @@ fn apply_model(widgets: &Widgets, model: &UiModel) {
     widgets.settings_label.set_selectable(false);
     widgets.diagnostics_label.set_selectable(false);
     apply_action_visibility(widgets, model);
+}
+
+fn show_problems(widgets: &Widgets, problems: &Problems) {
+    // Not rebuilt without need: this would move the keyboard focus.
+    if *widgets.shown_problems.borrow() == *problems {
+        return;
+    }
+    widgets.shown_problems.replace(problems.clone());
+    while let Some(child) = widgets.problems_list.first_child() {
+        widgets.problems_list.remove(&child);
+    }
+    widgets.problems_card.set_visible(problems.total > 0);
+    for problem in &problems.files {
+        let row = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let name = body_label();
+        name.set_text(problem.path.trim_start_matches("disk:/"));
+        name.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        name.set_selectable(true);
+        let reason = body_label();
+        reason.add_css_class("note-text");
+        let mut text = describe_problem(&problem.error);
+        if problem.is_retried {
+            text = format!("{text}. {}", tr("It will be tried again automatically."));
+        }
+        reason.set_text(&text);
+        reason.set_tooltip_text(Some(&redact_links(&problem.error)));
+        row.append(&name);
+        row.append(&reason);
+        widgets.problems_list.append(&row);
+    }
+    let hidden = problems.total.saturating_sub(problems.files.len() as u64);
+    if hidden > 0 {
+        let more = body_label();
+        more.set_text(&tr("and {count} more").replace("{count}", &hidden.to_string()));
+        widgets.problems_list.append(&more);
+    }
 }
 
 fn refresh_ui_async(widgets: &Rc<Widgets>) {
@@ -1818,6 +1872,8 @@ fn render_guided_command_blocks(container: &gtk4::Box, commands: &[String]) {
         let command_label = gtk4::Label::new(Some(command));
         command_label.add_css_class("monospace");
         command_label.set_selectable(true);
+        command_label.set_wrap(true);
+        command_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         command_label.set_xalign(0.0);
         command_label.set_hexpand(true);
         command_label.set_margin_start(10);
@@ -1857,13 +1913,13 @@ fn install_css() {
     provider.load_from_data(
         ".app-shell { background: alpha(@window_fg_color, 0.015); }\n\
          .app-header { background: alpha(#fc3f1d, 0.10); border-bottom: 1px solid alpha(#fc3f1d, 0.24); }\n\
-         .app-title { font-weight: 800; letter-spacing: 0.02em; color: #cf3616; }\n\
+         .app-title { font-weight: 800; letter-spacing: 0.02em; }\n\
          .navigation-sidebar { padding: 10px; border-radius: 20px; background: alpha(#fc3f1d, 0.05); border: 1px solid alpha(#fc3f1d, 0.18); box-shadow: inset 0 1px 0 alpha(#ffffff, 0.03); }\n\
          .navigation-sidebar row { border-radius: 12px; margin: 2px 0; padding: 5px 8px; transition: 120ms ease-out; }\n\
          .navigation-sidebar row:hover { background: alpha(#fc3f1d, 0.07); }\n\
          .navigation-sidebar row:selected { background: #cf3616; box-shadow: inset 0 0 0 1px alpha(#ffb25c, 0.42); }\n\
          .navigation-sidebar row:selected label { color: white; font-weight: 700; }\n\
-         .content-stack { min-width: 740px; }\n\
+         .content-stack { min-width: 480px; }\n\
          .overview-strip { padding-top: 8px; padding-bottom: 4px; }\n\
          .overview-tile { padding: 10px 13px; border-radius: 15px; background: alpha(@window_fg_color, 0.035); border: 1px solid alpha(#fc3f1d, 0.14); box-shadow: inset 0 1px 0 alpha(#ffffff, 0.03); }\n\
          .overview-title { opacity: 0.90; font-weight: 700; }\n\
@@ -1883,9 +1939,9 @@ fn install_css() {
          .action-row > button:not(.suggested-action):not(.destructive-action) { border-color: alpha(#fc3f1d, 0.24); }\n\
          .action-row > button.destructive-action { box-shadow: inset 0 1px 0 alpha(#ffffff, 0.08); }\n\
          .pill { border-radius: 999px; padding: 4px 10px; font-weight: 600; }\n\
-         .status-ready { background: alpha(@success_bg_color, 0.32); color: @success_fg_color; }\n\
-         .status-needs { background: alpha(#ffb25c, 0.20); color: @warning_fg_color; }\n\
-         .status-error { background: alpha(@error_bg_color, 0.30); color: @error_fg_color; }\n\
+         .status-ready { background: alpha(@success_bg_color, 0.32); color: @window_fg_color; }\n\
+         .status-needs { background: alpha(#ffb25c, 0.20); color: @window_fg_color; }\n\
+         .status-error { background: alpha(@error_bg_color, 0.30); color: @window_fg_color; }\n\
          .status-unknown { background: alpha(@window_fg_color, 0.12); color: alpha(@window_fg_color, 0.88); }\n\
          .accent { color: #cf3616; }\n",
     );

@@ -4,6 +4,8 @@ use std::process::Command;
 use serde::Serialize;
 use yadisk_integrations::components::is_flatpak;
 
+use crate::control_client::DaemonSettings;
+
 const DEFAULT_SYNC_DIR_NAME: &str = "Yandex Disk";
 const DEFAULT_REMOTE_ROOT: &str = "disk:/";
 const DEFAULT_CLOUD_POLL_SECS: u64 = 15;
@@ -21,6 +23,20 @@ pub struct SettingsSnapshot {
     pub autostart: String,
 }
 
+impl SettingsSnapshot {
+    /// Replaces the guesses with what the running daemon uses.
+    pub fn with_daemon(mut self, daemon: DaemonSettings) -> Self {
+        self.sync_root = daemon.sync_root;
+        self.cache_root = daemon.cache_root;
+        self.remote_root = daemon.remote_root;
+        self.cloud_poll_secs = daemon.cloud_poll_secs;
+        self.worker_loop_ms = daemon.worker_loop_ms;
+        self.local_watcher_enabled = daemon.local_watcher_enabled;
+        self
+    }
+}
+
+/// The settings as the environment of the app gives them.
 pub fn read_settings_snapshot() -> SettingsSnapshot {
     let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
     let sync_root = std::env::var("YADISK_SYNC_DIR")
