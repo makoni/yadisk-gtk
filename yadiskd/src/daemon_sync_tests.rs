@@ -121,21 +121,27 @@ impl Harness {
             .await
             .unwrap();
         let removable = self.history.finish_pass(current);
-        prune_removed_materialized_paths(
+        let failed = prune_removed_materialized_paths(
             &removable,
             &self.history.materialized,
             sync,
             cache,
             "disk:/",
         )
-        .await
-        .unwrap();
+        .await;
+        self.history.untrashed.extend(failed);
     }
 
     async fn apply_offline_changes(&self) {
-        apply_offline_changes(&self.engine, self.sync.path(), self.cache.path(), "disk:/")
-            .await
-            .unwrap();
+        apply_offline_changes(
+            &self.engine,
+            self.sync.path(),
+            self.cache.path(),
+            "disk:/",
+            &self.history,
+        )
+        .await
+        .unwrap();
     }
 
     /// Runs `change` as if the daemon were stopped, then starts it again.
@@ -1783,4 +1789,163 @@ async fn changing_a_file_does_not_wait_for_a_stalled_server() {
         ]
     );
     assert_eq!(h.cached("disk:/c.txt").as_deref(), Some(&b"B"[..]));
+}
+
+#[tokio::test]
+async fn links_pipes_and_what_is_behind_them_are_left_alone() {
+    let mut h = Harness::start(&[("disk:/keep.txt", Some(b"K"))]).await;
+    let outside = outside_tree();
+    let target = outside.path().join("original.txt");
+    std::fs::write(&target, b"precious").unwrap();
+    std::os::unix::fs::symlink(&target, h.local("link.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), h.local("folder")).unwrap();
+    // A user may also put a link in place of a synchronized file.
+    std::fs::remove_file(h.local("keep.txt")).unwrap();
+    std::os::unix::fs::symlink(&target, h.local("keep.txt")).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(h.local("pipe"))
+        .status();
+    assert!(made.unwrap().success());
+    h.watcher = Some(start_notify_watcher(h.sync.path()).unwrap());
+    std::fs::write(outside.path().join("private.txt"), b"secret").unwrap();
+
+    for path in ["/link.txt", "/folder", "/pipe", "/keep.txt"] {
+        let event = LocalEvent::Upload { path: path.into() };
+        let (sync, cache) = (h.sync.path(), h.cache.path());
+        handle_local_event(&h.engine, sync, cache, "disk:/", &mut h.seen, event).await;
+    }
+    h.settle().await;
+    let _ = h.engine.evict_path("disk:/keep.txt").await;
+    h.settle().await;
+    h.while_stopped(|_| {}).await;
+    h.settle().await;
+    assert_eq!(h.remote(), [file("disk:/keep.txt", b"K")]);
+    assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+}
+
+#[tokio::test]
+async fn name_with_a_backslash_does_not_stand_for_another_file() {
+    let mut h = Harness::start(&[("disk:/Docs", None), ("disk:/Docs/a.txt", Some(b"A"))]).await;
+    std::fs::write(h.local("Docs\\a.txt"), b"x").unwrap();
+    std::fs::remove_file(h.local("Docs\\a.txt")).unwrap();
+    h.settle().await;
+    assert!(h.remote_trash().is_empty());
+}
+
+#[tokio::test]
+async fn one_bad_path_does_not_keep_the_others_away() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::start(&[("disk:/Docs", None), ("disk:/Docs/a.txt", Some(b"A"))]).await;
+    let long = format!("disk:/{}.txt", "ж".repeat(150));
+    let closed = h.local("Docs");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o0)).unwrap();
+    {
+        let mut disk = h.disk.0.lock().unwrap();
+        disk.put(&long, Some(b"L"));
+        disk.put("disk:/яя.txt", Some(b"Z"));
+    }
+    h.poll().await;
+    h.materialize().await;
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(h.local("яя.txt").exists());
+    assert!(h.history.failed.contains(&h.local(&long["disk:/".len()..])));
+    h.settle().await;
+    assert!(h.remote_trash().is_empty());
+}
+
+#[tokio::test]
+async fn file_and_folder_replace_each_other_in_the_cloud() {
+    let mut h = Harness::start(&[
+        ("disk:/a", Some(b"A")),
+        ("disk:/b", None),
+        ("disk:/b/in.txt", Some(b"I")),
+    ])
+    .await;
+    {
+        let mut disk = h.disk.0.lock().unwrap();
+        disk.entries.clear();
+        disk.put("disk:/a", None);
+        disk.put("disk:/a/in.txt", Some(b"I"));
+        disk.put("disk:/b", Some(b"B"));
+        disk.put("disk:/z.txt", Some(b"Z"));
+    }
+    let remote = h.remote();
+    h.settle().await;
+    h.settle().await;
+    assert!(h.local("a/in.txt").is_file() && h.local("b").is_file());
+    assert!(h.local("z.txt").exists());
+    assert_eq!(h.remote(), remote);
+}
+
+#[tokio::test]
+async fn file_that_cannot_be_trashed_does_not_come_back_to_the_cloud() {
+    let mut h = Harness::start(&[("disk:/a.txt", Some(b"A")), ("disk:/k", Some(b"K"))]).await;
+    let blocker = h.trash.path().join("file");
+    std::fs::write(&blocker, b"").unwrap();
+    TEST_TRASH_DIR.set(Some(blocker.join("no")));
+    h.disk.0.lock().unwrap().entries.remove("disk:/a.txt");
+    for _ in 0..2 {
+        h.settle().await;
+        h.apply_offline_changes().await;
+    }
+    assert_eq!(h.remote(), [file("disk:/k", b"K")]);
+    assert!(h.local("a.txt").exists());
+
+    TEST_TRASH_DIR.set(Some(h.trash.path().to_path_buf()));
+    h.settle().await;
+    assert!(!h.local("a.txt").exists());
+    assert_eq!(h.remote(), [file("disk:/k", b"K")]);
+}
+
+#[tokio::test]
+async fn growing_file_is_sent_when_it_is_complete() {
+    let mut h = Harness::start(&[]).await;
+    let mut growing = std::fs::File::create(h.local("big.bin")).unwrap();
+    for _ in 0..5 {
+        std::io::Write::write_all(&mut growing, &[1; 10_000]).unwrap();
+        h.events().await;
+        h.work().await;
+    }
+    assert!(!h.requested("PUT /content"));
+    drop(growing);
+    h.events().await;
+    h.work().await;
+    assert_eq!(h.remote(), [file("disk:/big.bin", &[1; 50_000])]);
+}
+
+#[tokio::test]
+async fn changes_whose_events_were_lost_are_found_by_a_scan() {
+    let mut h = Harness::start(&[
+        ("disk:/a.txt", Some(b"A")),
+        ("disk:/b.txt", Some(b"B")),
+        ("disk:/D", None),
+        ("disk:/D/in.txt", Some(b"I")),
+        ("disk:/keep", Some(b"K")),
+    ])
+    .await;
+    std::fs::remove_file(h.local("a.txt")).unwrap();
+    h.rename("b.txt", "c.txt");
+    h.rename("D", "E");
+    // As after `LocalEvent::Rescan`; the events arrive as well, but too late.
+    h.apply_offline_changes().await;
+    h.settle().await;
+    let expected = [
+        dir("disk:/E"),
+        file("disk:/E/in.txt", b"I"),
+        file("disk:/c.txt", b"B"),
+        file("disk:/keep", b"K"),
+    ];
+    assert_eq!(h.remote(), expected);
+    assert_eq!(h.remote_trash(), ["disk:/a.txt"]);
+}
+
+#[test]
+fn unfinished_copies_are_removed() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("dir")).unwrap();
+    let partial = root.path().join("dir/.yadisk-partial-1-2");
+    std::fs::write(&partial, b"half").unwrap();
+    std::fs::write(root.path().join("dir/file"), b"whole").unwrap();
+    remove_unfinished_copies(root.path());
+    assert!(!partial.exists() && root.path().join("dir/file").exists());
 }

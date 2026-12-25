@@ -40,6 +40,8 @@ const DEFAULT_WORKER_LOOP_MS: u64 = 500;
 const DEFAULT_WORKER_COUNT: u64 = 4;
 const DEFAULT_EVICTION_SECS: u64 = 60;
 const DEFAULT_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Each attempt walks through the whole folder.
+const WATCH_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const SHUTDOWN_TASK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
@@ -150,10 +152,6 @@ impl DaemonRuntime {
                 .with_token_provider(token_provider)
                 .with_auth_status(auth_status),
         );
-        engine
-            .recover_after_restart()
-            .await
-            .context("failed to restore the operation queue")?;
 
         Ok(Self { config, engine })
     }
@@ -204,6 +202,20 @@ impl DaemonRuntime {
             .build()
             .await
             .context("failed to start D-Bus object server")?;
+
+        // Only now it is certain that no other daemon is working.
+        self.engine
+            .recover_after_restart()
+            .await
+            .context("failed to restore the operation queue")?;
+        let mut roots = vec![self.config.cache_root.clone()];
+        if !is_fuse_mounted(&self.config.sync_root) {
+            roots.push(self.config.sync_root.clone());
+        }
+        tokio::task::spawn_blocking(move || {
+            roots.iter().for_each(|root| remove_unfinished_copies(root));
+        })
+        .await?;
 
         let (tray_state_tx, tray_state_rx) = mpsc::unbounded_channel::<TraySyncState>();
         let shutdown = CancellationToken::new();
@@ -263,6 +275,9 @@ impl DaemonRuntime {
                         match start_notify_watcher(&watcher_sync_root) {
                             Ok(bundle) => {
                                 watcher = Some(bundle);
+                                if folder_watcher.is_unwatched.swap(false, Ordering::SeqCst) {
+                                    folder_watcher.rescan();
+                                }
                                 warned = false;
                             }
                             Err(err) => {
@@ -272,8 +287,9 @@ impl DaemonRuntime {
                                     );
                                     warned = true;
                                 }
-                                if sleep_or_shutdown(&shutdown_watcher, Duration::from_secs(2))
-                                    .await
+                                folder_watcher.is_unwatched.store(true, Ordering::SeqCst);
+                                folder_watcher.rescan();
+                                if sleep_or_shutdown(&shutdown_watcher, WATCH_RETRY_INTERVAL).await
                                 {
                                     break;
                                 }
@@ -287,7 +303,12 @@ impl DaemonRuntime {
                     tokio::select! {
                         _ = shutdown_watcher.cancelled() => break,
                         event = rx.recv() => match event {
+                            Some(LocalEvent::Rescan) => {
+                                eprintln!("[yadiskd] some local events were lost, looking again");
+                                folder_watcher.rescan();
+                            }
                             Some(event) => {
+                                folder_watcher.events_waiting.fetch_add(1, Ordering::SeqCst);
                                 let _ = local_tx.send(event);
                             }
                             None => {
@@ -428,6 +449,15 @@ impl DaemonRuntime {
                     folder_materialize.reset();
                     history = MaterializeHistory::default();
                 }
+                // Their paths would look deleted or new.
+                if folder_materialize.events_waiting.load(Ordering::SeqCst) > 0 {
+                    watch.repeat();
+                    drop(access);
+                    if sleep_or_shutdown(&shutdown_materialize, Duration::from_millis(200)).await {
+                        break;
+                    }
+                    continue;
+                }
                 let in_sync = folder_materialize.in_sync.load(Ordering::SeqCst);
                 if !in_sync || !history.is_settled() {
                     watch.repeat();
@@ -455,6 +485,7 @@ impl DaemonRuntime {
                         &materialize_sync_root,
                         &materialize_cache_root,
                         &materialize_remote_root,
+                        &history,
                     )
                     .await
                 };
@@ -490,19 +521,24 @@ impl DaemonRuntime {
                         {
                             Ok(current_paths) => {
                                 let removable = history.finish_pass(current_paths);
-                                if in_sync
-                                    && let Err(err) = prune_removed_materialized_paths(
+                                if in_sync {
+                                    let failed = prune_removed_materialized_paths(
                                         &removable,
                                         &history.materialized,
                                         &materialize_sync_root,
                                         &materialize_cache_root,
                                         &materialize_remote_root,
                                     )
-                                    .await
-                                {
-                                    watch.repeat();
-                                    eprintln!("[yadiskd] materialize prune error: {err}");
+                                    .await;
+                                    history.untrashed.extend(failed);
+                                } else {
+                                    // Not looked at while the scan was due.
+                                    history.untrashed.extend(removable);
                                 }
+                                folder_materialize.is_incomplete.store(
+                                    !history.failed.is_empty() || !history.untrashed.is_empty(),
+                                    Ordering::SeqCst,
+                                );
                             }
                             Err(err) => {
                                 watch.repeat();
@@ -741,6 +777,10 @@ impl DaemonRuntime {
                         ("error", "another account")
                     } else if engine_for_signals.has_token() && folder_signal.misses_mount() {
                         ("error", "folder is not mounted")
+                    } else if folder_signal.is_unwatched.load(Ordering::SeqCst) {
+                        ("error", "folder is not watched")
+                    } else if folder_signal.is_incomplete.load(Ordering::SeqCst) {
+                        ("error", "folder is incomplete")
                     } else if cloud_space_warn {
                         ("running", "cloud space low")
                     } else {
@@ -828,6 +868,7 @@ impl DaemonRuntime {
                             None => break,
                         },
                     };
+                    let _handled = WaitingEvent(&folder_local.events_waiting);
                     let _access = folder_local.access.read().await;
                     if !folder_local.events_enabled.load(Ordering::SeqCst) {
                         continue;
@@ -889,6 +930,15 @@ impl DaemonRuntime {
         shutdown_task("tray", tray_handle).await;
 
         Ok(())
+    }
+}
+
+/// Counts an event as handled in the end, whatever happens to it.
+struct WaitingEvent<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for WaitingEvent<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

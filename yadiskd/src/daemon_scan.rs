@@ -166,6 +166,7 @@ async fn apply_offline_changes(
     sync_root: &Path,
     cache_root: &Path,
     remote_root: &str,
+    history: &MaterializeHistory,
 ) -> anyhow::Result<()> {
     let identity = match sync_root_identity(sync_root).await {
         Some(identity) => format!("{}|{identity:?}", sync_root.display()),
@@ -180,7 +181,11 @@ async fn apply_offline_changes(
         let tree = indexed_tree(engine, remote_root, remote_root).await?;
         let mut missing: Vec<(&String, &TreeEntry, &LocalFile)> = Vec::new();
         for (path, entry) in &tree {
-            let Some(local) = &entry.local else {
+            let Some(local) = entry
+                .local
+                .as_ref()
+                .filter(|local| **local != being_replaced())
+            else {
                 continue;
             };
             // The scan also leaves out what it cannot read or synchronize.
@@ -225,6 +230,9 @@ async fn apply_offline_changes(
             }
         }
         for path in found.iter().filter(|found| !tree.contains_key(&found.path)) {
+            if history.awaits_removal(&sync_path_for(sync_root, &path.path)?) {
+                continue;
+            }
             eprintln!("[yadiskd] found offline change: new {}", path.path);
             if let Err(err) = ingest_untracked_path(engine, sync_root, cache_root, path).await {
                 eprintln!("[yadiskd] local ingest error: {}: {err}", path.path);
@@ -256,7 +264,12 @@ async fn ingest_missed_paths(
     for path in found.iter().filter(|found| !tree.contains_key(&found.path)) {
         // Files deleted in the cloud wait here to be moved to the trash.
         let local = sync_path_for(sync_root, &path.path)?;
-        if history.materialized.contains(&local) || history.stale.contains(&local) {
+        if history.awaits_removal(&local) {
+            continue;
+        }
+        let age = unix_nanos(Ok(std::time::SystemTime::now())) - path.record.modified_ns;
+        if !path.is_dir && (0..LOCAL_EDIT_SETTLE.as_nanos() as i64).contains(&age) {
+            // Possibly still being written.
             continue;
         }
         if !seen_before.contains(&path.path) {

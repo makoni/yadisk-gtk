@@ -610,3 +610,9 @@ msgstr ""
 
 msgid "The folder is not mounted. Check that the FUSE helper is installed, then press Restart."
 msgstr ""
+
+msgid "Changes in the folder are noticed with a delay: the system limit for watched folders is reached, or some folders cannot be read."
+msgstr ""
+
+msgid "Some files cannot be stored in the folder. The service log tells which."
+msgstr ""

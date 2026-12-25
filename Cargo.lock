@@ -6392,6 +6392,7 @@ dependencies = [
  "keyring",
  "keyring-core",
  "ksni",
+ "libc",
  "md5",
  "notify",
  "rand 0.10.1",
