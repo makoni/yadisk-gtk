@@ -210,7 +210,14 @@ impl SyncFolder {
             anyhow::bail!("the folder is being synchronized, try again later");
         }
         let staging = self.cache_root.join(FUSE_STAGING_DIR);
-        if std::fs::read_dir(&staging).is_ok_and(|mut files| files.next().is_some()) {
+        // Backup files of editors never leave the computer anyway.
+        let has_unsaved = leftovers(&staging).iter().any(|left| {
+            left.path.as_deref().is_none_or(|path| {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                !name.is_empty() && !is_ignored_temporary_name(name)
+            })
+        });
+        if has_unsaved {
             anyhow::bail!(
                 "close the files you are editing, unsaved changes are in {}",
                 staging.display()

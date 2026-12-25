@@ -680,6 +680,16 @@ impl IndexStore {
         Ok(())
     }
 
+    /// Puts an interrupted operation back.
+    pub async fn release_op(&self, op: &Operation) -> Result<(), IndexError> {
+        sqlx::query("UPDATE ops_queue SET in_progress = 0 WHERE kind = ?1 AND path = ?2")
+            .bind(operation_kind_as_str(&op.kind))
+            .bind(&op.path)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Schedules another attempt of a failed operation.
     pub async fn requeue_op(
         &self,

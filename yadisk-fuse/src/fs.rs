@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
@@ -16,7 +16,8 @@ use fuser::{
 use tokio::runtime::Runtime;
 use yadisk_integrations::ids::FUSE_STAGING_DIR;
 use yadiskd::sync::index::{FileState, IndexStore, ItemType, TreeEntry};
-use yadiskd::sync::paths::{cache_path_for, is_ignored_temporary_name};
+use yadiskd::sync::paths::{MAX_NAME_BYTES, cache_path_for, is_ignored_temporary_name};
+use yadiskd::sync::staging;
 
 use crate::inodes::{InodeMap, ROOT_INODE};
 
@@ -67,6 +68,9 @@ struct Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
+        if !self.keep {
+            staging::remove_note(&self.path);
+        }
         if self.keep {
             eprintln!(
                 "[yadisk-fuse] unsaved changes are kept in {}",
@@ -81,7 +85,7 @@ impl Drop for Staged {
 /// Content of a file in use. Readers keep the version they started with.
 #[derive(Default)]
 struct Content {
-    file: Option<File>,
+    file: Option<Arc<File>>,
     staged: Option<Staged>,
     dirty: bool,
     /// Hash of the version the content is based on. Not known while
@@ -89,9 +93,76 @@ struct Content {
     base: Option<String>,
 }
 
+/// What can be told about a file without waiting for whoever changes or saves it.
+#[derive(Clone, Default)]
+struct View {
+    file: Option<Arc<File>>,
+    staged: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct OpenContent {
+    content: Mutex<Content>,
+    view: Mutex<View>,
+}
+
+impl OpenContent {
+    fn lock(&self) -> ContentGuard<'_> {
+        ContentGuard {
+            content: lock(&self.content),
+            view: &self.view,
+        }
+    }
+
+    fn view(&self) -> View {
+        lock(&self.view).clone()
+    }
+}
+
+/// Publishes the view when the changes are done.
+struct ContentGuard<'a> {
+    content: MutexGuard<'a, Content>,
+    view: &'a Mutex<View>,
+}
+
+impl ContentGuard<'_> {
+    fn publish(&self) {
+        *lock(self.view) = View {
+            file: self.content.file.clone(),
+            staged: self
+                .content
+                .staged
+                .as_ref()
+                .map(|staged| staged.path.clone()),
+        };
+    }
+}
+
+impl std::ops::Deref for ContentGuard<'_> {
+    type Target = Content;
+
+    fn deref(&self) -> &Content {
+        &self.content
+    }
+}
+
+impl std::ops::DerefMut for ContentGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Content {
+        &mut self.content
+    }
+}
+
+impl Drop for ContentGuard<'_> {
+    fn drop(&mut self) {
+        self.publish();
+    }
+}
+
 struct OpenFile {
     opens: u32,
-    content: Arc<Mutex<Content>>,
+    /// How many of them may change the file.
+    writers: u32,
+    content: Arc<OpenContent>,
 }
 
 type Listing = Vec<(u64, FileType, String)>;
@@ -126,6 +197,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn io_error(err: std::io::Error) -> Errno {
     Errno::from_i32(err.raw_os_error().unwrap_or(libc::EIO))
+}
+
+/// The path of something that is about to get this name.
+fn new_child_path(parent: &str, name: &OsStr) -> Result<String> {
+    if name.len() > MAX_NAME_BYTES {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    child_path(parent, name)
 }
 
 fn child_path(parent: &str, name: &OsStr) -> Result<String> {
@@ -184,7 +263,7 @@ fn state_name(entry: &TreeEntry) -> &'static str {
 }
 
 /// Returns the hash the cloud has for the same content.
-fn copy_and_hash(source: &mut File, target: &mut impl Write) -> std::io::Result<String> {
+fn copy_and_hash(mut source: &File, target: &mut impl Write) -> std::io::Result<String> {
     source.seek(SeekFrom::Start(0))?;
     let mut hash = md5::Context::new();
     let mut buffer = vec![0; 256 * 1024];
@@ -230,14 +309,14 @@ impl Mounted {
     /// The version the user replaces without having opened it.
     fn current_version(&self, entry: &TreeEntry) -> Option<String> {
         if entry.dirty {
-            let mut file = File::open(self.cached(entry)?).ok()?;
-            return copy_and_hash(&mut file, &mut std::io::sink()).ok();
+            let file = File::open(self.cached(entry)?).ok()?;
+            return copy_and_hash(&file, &mut std::io::sink()).ok();
         }
         let item = &entry.item;
         item.last_synced_hash.clone().or_else(|| item.hash.clone())
     }
 
-    fn content(&self, ino: u64) -> Option<Arc<Mutex<Content>>> {
+    fn content(&self, ino: u64) -> Option<Arc<OpenContent>> {
         lock(&self.files)
             .get(&ino)
             .map(|file| Arc::clone(&file.content))
@@ -245,12 +324,52 @@ impl Mounted {
 
     /// Attributes of content that is newer than the index.
     fn staged_attributes(&self, ino: u64) -> Option<FileAttr> {
-        let content = self.content(ino)?;
-        let content = lock(&content);
-        content.staged.as_ref()?;
-        let meta = content.file.as_ref()?.metadata().ok()?;
+        let view = self.content(ino)?.view();
+        view.staged?;
+        let meta = view.file?.metadata().ok()?;
         let modified = meta.modified().unwrap_or(UNIX_EPOCH);
         Some(attributes(ino, FileType::RegularFile, meta.len(), modified))
+    }
+
+    /// Attributes that fit to what a reader gets, which may be an older version.
+    fn attributes_in_use(&self, ino: u64, entry: &TreeEntry) -> FileAttr {
+        let mut attr = self.entry_attributes(ino, entry);
+        let file = self.content(ino).and_then(|content| content.view().file);
+        if let Some(meta) = file.and_then(|file| file.metadata().ok()) {
+            attr.size = meta.len();
+            attr.blocks = attr.size.div_ceil(512);
+        }
+        attr
+    }
+
+    /// Lets files that are opened from now on have the current version, while
+    /// whoever reads an older one can finish. A file open for writing stays as it
+    /// is: saving it finds out that there is another version.
+    fn leave_old_version(&self, path: &str, entry: &TreeEntry) {
+        let Some(ino) = lock(&self.inodes).find(path) else {
+            return;
+        };
+        let content = match lock(&self.files).get(&ino) {
+            Some(file) if file.writers == 0 => Arc::clone(&file.content),
+            _ => return,
+        };
+        let view = content.view();
+        let (Some(file), None) = (view.file, view.staged) else {
+            return;
+        };
+        let is_current = match self.cached(entry) {
+            Some(cached) => match (std::fs::metadata(cached), file.metadata()) {
+                (Ok(cached), Ok(used)) => cached.ino() == used.ino() && cached.dev() == used.dev(),
+                _ => true,
+            },
+            None => match content.content.try_lock() {
+                Ok(content) => content.base.is_some() && content.base == entry.item.hash,
+                Err(_) => true,
+            },
+        };
+        if !is_current {
+            self.detach(path);
+        }
     }
 
     fn entry_attributes(&self, ino: u64, entry: &TreeEntry) -> FileAttr {
@@ -279,12 +398,11 @@ impl Mounted {
             return Ok(attributes(ino, FileType::Directory, 0, UNIX_EPOCH));
         }
         if let Some(entry) = self.path(ino).ok().and_then(|path| self.entry(&path).ok()?) {
-            return Ok(self.entry_attributes(ino, &entry));
+            return Ok(self.attributes_in_use(ino, &entry));
         }
         // Deleted, but still open.
         let content = self.content(ino).ok_or(Errno::ENOENT)?;
-        let content = lock(&content);
-        let meta = content.file.as_ref().ok_or(Errno::ENOENT)?.metadata();
+        let meta = content.view().file.ok_or(Errno::ENOENT)?.metadata();
         let meta = meta.map_err(io_error)?;
         let modified = meta.modified().unwrap_or(UNIX_EPOCH);
         Ok(attributes(ino, FileType::RegularFile, meta.len(), modified))
@@ -297,8 +415,9 @@ impl Mounted {
             Some(attr) => attr,
             None => {
                 let entry = self.entry(path)?.ok_or(Errno::ENOENT)?;
+                self.leave_old_version(path, &entry);
                 let ino = lock(&self.inodes).number_for(path);
-                self.entry_attributes(ino, &entry)
+                self.attributes_in_use(ino, &entry)
             }
         };
         lock(&self.inodes).acquire(path);
@@ -307,13 +426,13 @@ impl Mounted {
 
     /// Files with staged content that the index does not know, below a folder.
     fn unknown_files(&self, dir: &str) -> Vec<(u64, String)> {
-        let candidates: Vec<(u64, Arc<Mutex<Content>>)> = lock(&self.files)
+        let candidates: Vec<(u64, Arc<OpenContent>)> = lock(&self.files)
             .iter()
             .map(|(ino, file)| (*ino, Arc::clone(&file.content)))
             .collect();
         candidates
             .into_iter()
-            .filter(|(_, content)| lock(content).staged.is_some())
+            .filter(|(_, content)| content.view().staged.is_some())
             .filter_map(|(ino, _)| {
                 let path = self.path(ino).ok()?;
                 let (parent, name) = path.rsplit_once('/')?;
@@ -405,8 +524,8 @@ impl Mounted {
 
     /// Opens the content for reading if that has not happened yet. The lock is
     /// not held while waiting for a download.
-    fn load(&self, ino: u64, content: &Mutex<Content>) -> Result<()> {
-        if lock(content).file.is_some() {
+    fn load(&self, ino: u64, content: &OpenContent) -> Result<()> {
+        if content.lock().file.is_some() {
             return Ok(());
         }
         let path = self.path(ino)?;
@@ -421,62 +540,81 @@ impl Mounted {
         let _ = self
             .runtime
             .block_on(self.index.touch_accessed_by_path(&path, now_unix()));
-        let mut content = lock(content);
+        let mut content = content.lock();
         if content.file.is_none() {
-            content.file = Some(file);
+            content.file = Some(Arc::new(file));
             content.base = base;
         }
         Ok(())
     }
 
     /// Gives the file a private copy that can be changed.
-    fn stage(&self, content: &mut Content) -> Result<()> {
-        if content.staged.is_some() {
-            return Ok(());
+    fn stage(&self, ino: u64, content: &mut ContentGuard<'_>) -> Result<()> {
+        if let Some(staged) = &content.staged {
+            if !staged.keep || staged.path.exists() {
+                return Ok(());
+            }
+            // The daemon has taken the file although its answer did not arrive,
+            // so the open file is in the cache now and must not be changed.
+            content.staged = None;
+            content.base = None;
         }
         let staging = self.cache_root.join(FUSE_STAGING_DIR);
         std::fs::create_dir_all(&staging).map_err(io_error)?;
-        let path = staging.join(format!(
-            "{}-{}",
-            std::process::id(),
-            self.next_id.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut copy = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(io_error)?;
+        // Names may be taken by what an earlier process with this number left.
+        let (path, mut copy) = loop {
+            let path = staging.join(format!(
+                "{}-{}",
+                std::process::id(),
+                self.next_id.fetch_add(1, Ordering::Relaxed)
+            ));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(copy) => break (path, copy),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(io_error(err)),
+            }
+        };
         let staged = Staged { path, keep: false };
-        if let Some(source) = &mut content.file {
+        if let Some(source) = content.file.clone() {
             if content.base.is_some() {
+                let mut source = &*source;
                 source.seek(SeekFrom::Start(0)).map_err(io_error)?;
-                std::io::copy(source, &mut copy).map_err(io_error)?;
+                std::io::copy(&mut source, &mut copy).map_err(io_error)?;
             } else {
-                content.base = Some(copy_and_hash(source, &mut copy).map_err(io_error)?);
+                content.base = Some(copy_and_hash(&source, &mut copy).map_err(io_error)?);
             }
         }
-        content.file = Some(copy);
+        staging::write_note(&staged.path, self.path(ino).ok().as_deref()).map_err(io_error)?;
+        content.file = Some(Arc::new(copy));
         content.staged = Some(staged);
+        // Before the caller goes on, and maybe waits for the daemon.
+        content.publish();
         Ok(())
     }
 
-    fn open(&self, ino: u64) -> Arc<Mutex<Content>> {
+    fn open(&self, ino: u64, writable: bool) -> Arc<OpenContent> {
         let mut files = lock(&self.files);
         let file = files.entry(ino).or_insert_with(|| {
             lock(&self.inodes).acquire_number(ino);
             OpenFile {
                 opens: 0,
+                writers: 0,
                 content: Arc::default(),
             }
         });
         file.opens += 1;
+        file.writers += u32::from(writable);
         Arc::clone(&file.content)
     }
 
-    fn close(&self, ino: u64) -> Result<()> {
+    fn close(&self, ino: u64, writable: bool) -> Result<()> {
         let committed = self.commit(ino);
-        self.close_unused(ino);
+        self.close_unused(ino, writable);
         committed
     }
 
@@ -484,7 +622,7 @@ impl Mounted {
         let Some(content) = self.content(ino) else {
             return;
         };
-        if self.path(ino).is_ok() && lock(&content).staged.is_some() {
+        if self.path(ino).is_ok() && content.view().staged.is_some() {
             return;
         }
         let mut files = lock(&self.files);
@@ -495,9 +633,10 @@ impl Mounted {
         }
     }
 
-    fn close_unused(&self, ino: u64) {
+    fn close_unused(&self, ino: u64, writable: bool) {
         if let Some(file) = lock(&self.files).get_mut(&ino) {
             file.opens = file.opens.saturating_sub(1);
+            file.writers = file.writers.saturating_sub(u32::from(writable));
         }
         self.forget_if_done(ino);
     }
@@ -512,7 +651,7 @@ impl Mounted {
         let (Some(content), Ok(path)) = (self.content(ino), self.path(ino)) else {
             return Ok(());
         };
-        let mut content = lock(&content);
+        let mut content = content.lock();
         if !content.dirty {
             return Ok(());
         }
@@ -525,15 +664,21 @@ impl Mounted {
         let Some(staged) = &mut content.staged else {
             return Ok(());
         };
-        if let Err(err) = self
-            .daemon
-            .commit_file(&path, &staged.path, base.as_deref())
+        // It may have arrived although the answer to an earlier attempt did not.
+        let has_arrived = |staged: &Staged| staged.keep && !staged.path.exists();
+        if !has_arrived(staged)
+            && let Err(err) = self
+                .daemon
+                .commit_file(&path, &staged.path, base.as_deref())
         {
             eprintln!("[yadisk-fuse] cannot save {path}: {err:#}");
             staged.keep = true;
-            return Err(Errno::EIO);
+            if !has_arrived(staged) {
+                return Err(Errno::EIO);
+            }
         }
-        // The daemon has moved the file away, there is nothing left to remove.
+        // The daemon has moved the file away, only the note is left.
+        staged.keep = false;
         content.staged = None;
         content.dirty = false;
         content.base = None;
@@ -557,7 +702,7 @@ impl Mounted {
     fn read(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>> {
         let content = self.content(ino).ok_or(Errno::EBADF)?;
         self.load(ino, &content)?;
-        let content = lock(&content);
+        let content = content.lock();
         let file = content.file.as_ref().ok_or(Errno::EIO)?;
         let mut data = vec![0; size as usize];
         let mut filled = 0;
@@ -577,56 +722,54 @@ impl Mounted {
     fn write(&self, ino: u64, offset: u64, data: &[u8]) -> Result<()> {
         let content = self.content(ino).ok_or(Errno::EBADF)?;
         self.load(ino, &content)?;
-        let mut content = lock(&content);
-        self.stage(&mut content)?;
+        let mut content = content.lock();
+        self.stage(ino, &mut content)?;
         content.dirty = true;
         let file = content.file.as_ref().ok_or(Errno::EIO)?;
         file.write_all_at(data, offset).map_err(io_error)
     }
 
-    fn truncate(&self, ino: u64, content: &Mutex<Content>, size: u64) -> Result<()> {
+    fn truncate(&self, ino: u64, content: &OpenContent, size: u64) -> Result<()> {
         if size == 0 {
             // The old content is not needed, so do not download it.
             let current = match self.path(ino) {
                 Ok(path) => self.entry(&path)?,
                 Err(_) => None,
             };
-            let mut content = lock(content);
+            let mut content = content.lock();
             if content.staged.is_none() {
                 if content.base.is_none() {
-                    content.base = match (&mut content.file, &current) {
+                    content.base = match (&content.file, &current) {
                         (Some(file), _) => copy_and_hash(file, &mut std::io::sink()).ok(),
                         (None, Some(entry)) => self.current_version(entry),
                         (None, None) => None,
                     };
                 }
                 content.file = None;
-                self.stage(&mut content)?;
+                self.stage(ino, &mut content)?;
             }
         } else {
             self.load(ino, content)?;
         }
-        let mut content = lock(content);
-        self.stage(&mut content)?;
+        let mut content = content.lock();
+        self.stage(ino, &mut content)?;
         content.dirty = true;
         let file = content.file.as_ref().ok_or(Errno::EIO)?;
         file.set_len(size).map_err(io_error)
     }
 
     fn set_size(&self, ino: u64, size: u64) -> Result<()> {
-        let content = self.open(ino);
+        let content = self.open(ino, false);
         let result = self.truncate(ino, &content, size);
-        let is_open = lock(&self.files)
+        let has_writers = lock(&self.files)
             .get(&ino)
-            .is_some_and(|file| file.opens > 1);
-        if is_open {
-            // Whoever has it open will write more and hands it over on close.
-            if let Some(file) = lock(&self.files).get_mut(&ino) {
-                file.opens -= 1;
-            }
+            .is_some_and(|file| file.writers > 0);
+        if has_writers {
+            // They will write more and hand it over on close.
+            self.close_unused(ino, false);
             return result;
         }
-        result.and(self.close(ino))
+        result.and(self.close(ino, false))
     }
 
     fn set_modified(&self, ino: u64, time: TimeOrNow) {
@@ -637,7 +780,7 @@ impl Mounted {
             TimeOrNow::Now => SystemTime::now(),
         };
         if let Some(content) = self.content(ino) {
-            let content = lock(&content);
+            let content = content.lock();
             if content.staged.is_some()
                 && let Some(file) = &content.file
             {
@@ -659,16 +802,16 @@ impl Mounted {
                 return Err(Errno::EEXIST);
             }
             let attr = self.lookup(path)?;
-            self.open(attr.ino.into());
+            self.open(attr.ino.into(), true);
             return Ok(attr);
         }
         let ino = lock(&self.inodes).number_for(path);
-        let content = self.open(ino);
+        let content = self.open(ino, true);
         {
-            let mut content = lock(&content);
-            if let Err(err) = self.stage(&mut content) {
+            let mut content = content.lock();
+            if let Err(err) = self.stage(ino, &mut content) {
                 drop(content);
-                self.close_unused(ino);
+                self.close_unused(ino, true);
                 return Err(err);
             }
             content.dirty = true;
@@ -687,11 +830,106 @@ impl Mounted {
         self.lookup(path)
     }
 
+    /// Keeps the notes next to staged files up to date after a rename or deletion.
+    fn note_targets(&self) {
+        let staged: Vec<(u64, PathBuf)> = lock(&self.files)
+            .iter()
+            .filter_map(|(ino, file)| Some((*ino, file.content.view().staged?)))
+            .collect();
+        for (ino, file) in staged {
+            if let Err(err) = staging::write_note(&file, self.path(ino).ok().as_deref()) {
+                eprintln!(
+                    "[yadisk-fuse] cannot update the note for {}: {err}",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    /// Hands over everything that is changed, also files that are still open.
+    /// The mount is about to stop.
+    fn save_all(&self) {
+        let changed: Vec<u64> = lock(&self.files)
+            .iter()
+            .filter(|(_, file)| file.content.view().staged.is_some())
+            .map(|(ino, _)| *ino)
+            .collect();
+        for ino in changed {
+            let _ = self.commit(ino);
+            // What the daemon did not take is found again after the start.
+            if let Some(staged) = self.content(ino).and_then(|content| {
+                let mut content = content.lock();
+                content.staged.as_mut().map(|staged| {
+                    staged.keep = true;
+                    staged.path.clone()
+                })
+            }) {
+                eprintln!("[yadisk-fuse] not saved yet: {}", staged.display());
+            }
+        }
+    }
+
+    /// Brings back content left by a mount that has stopped. It may be
+    /// incomplete, so it does not replace the file it was meant for.
+    fn restore_leftovers(&self, root: &str) {
+        for left in staging::leftovers(&self.cache_root.join(FUSE_STAGING_DIR)) {
+            let id = left
+                .file
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let is_in_use = id.split('-').next().is_some_and(|pid| {
+                pid != std::process::id().to_string()
+                    && std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .is_ok_and(|name| name.trim() == "yadisk-fuse")
+            });
+            let len = std::fs::metadata(&left.file).map_or(0, |meta| meta.len());
+            let path = match left.path {
+                _ if is_in_use => continue,
+                Some(path) if is_ignored_temporary_name(leaf_name(&path)) => {
+                    // A lock would tell that somebody still edits the file.
+                    let name = leaf_name(&path);
+                    let is_backup = name.ends_with('~') || name.starts_with(".goutputstream-");
+                    if is_backup || name.contains(".sw") {
+                        path
+                    } else {
+                        String::new()
+                    }
+                }
+                Some(path) if !path.is_empty() => recovered_name(&path, &id),
+                Some(_) => String::new(),
+                None => format!("{root}/Recovered file {id}"),
+            };
+            let file = OpenOptions::new().read(true).write(true).open(&left.file);
+            let (Ok(file), false) = (file, path.is_empty() || len == 0) else {
+                let _ = std::fs::remove_file(&left.file);
+                staging::remove_note(&left.file);
+                continue;
+            };
+            eprintln!("[yadisk-fuse] unsaved changes are back as {path}");
+            let ino = lock(&self.inodes).number_for(&path);
+            let content = self.open(ino, false);
+            {
+                let mut content = content.lock();
+                content.file = Some(Arc::new(file));
+                content.staged = Some(Staged {
+                    path: left.file,
+                    keep: true,
+                });
+                content.dirty = true;
+            }
+            self.close_unused(ino, false);
+        }
+        self.note_targets();
+    }
+
     /// The path does not name a file any more. Its content lives on while open.
     fn detach(&self, path: &str) {
         let ino = lock(&self.inodes).find(path);
         lock(&self.inodes).unlink(path);
         if let Some(ino) = ino {
+            self.note_targets();
             self.forget_if_done(ino);
         }
     }
@@ -707,6 +945,16 @@ impl Mounted {
             (false, true) => return Err(Errno::ENOTDIR),
             (true, true) if !self.children(path)?.is_empty() => return Err(Errno::ENOTEMPTY),
             _ => {}
+        }
+        // Whoever has it open can go on reading.
+        let ino = lock(&self.inodes).find(path);
+        if let Some(cached) = entry.as_ref().and_then(|entry| self.cached(entry))
+            && let Some(content) = ino.and_then(|ino| self.content(ino))
+        {
+            let mut content = content.lock();
+            if content.file.is_none() {
+                content.file = File::open(cached).ok().map(Arc::new);
+            }
         }
         if entry.is_some() {
             self.daemon
@@ -730,6 +978,10 @@ impl Mounted {
         }
         let source = self.entry(from)?;
         let source_is_dir = source.as_ref().is_some_and(is_dir);
+        let replaced = match (&source, self.entry(to)?) {
+            (None, Some(target)) if !is_dir(&target) => self.current_version(&target),
+            _ => None,
+        };
         if source_is_dir && to.starts_with(&format!("{from}/")) {
             return Err(Errno::EINVAL);
         }
@@ -752,13 +1004,18 @@ impl Mounted {
         }
         self.detach(to);
         lock(&self.inodes).rename(from, to);
+        self.note_targets();
         // A file the index does not know yet appears there under its new name.
         let ino = lock(&self.inodes).find(to);
         if source.is_none()
             && let Some(ino) = ino
         {
+            if let Some(content) = self.content(ino) {
+                content.lock().base = replaced;
+            }
             if let Err(err) = self.commit_locked(ino) {
                 lock(&self.inodes).rename(to, from);
+                self.note_targets();
                 return Err(err);
             }
             self.forget_if_done(ino);
@@ -772,6 +1029,16 @@ impl Mounted {
         }
         let entry = self.entry(&self.path(ino)?)?;
         Ok(entry.as_ref().map_or("syncing", state_name))
+    }
+}
+
+fn recovered_name(path: &str, id: &str) -> String {
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => {
+            format!("{folder}/{stem} (recovered {id}).{extension}")
+        }
+        _ => format!("{folder}/{name} (recovered {id})"),
     }
 }
 
@@ -802,6 +1069,7 @@ impl YadiskFs {
             listings: Mutex::default(),
             structure: RwLock::new(()),
         });
+        mounted.restore_leftovers(remote_root.trim_end_matches('/'));
         let retrying = Arc::downgrade(&mounted);
         runtime.spawn(async move {
             loop {
@@ -818,6 +1086,16 @@ impl YadiskFs {
         }
     }
 
+    /// Call the result before unmounting.
+    pub fn saver(&self) -> impl Fn() + Send + Sync + 'static {
+        let mounted = Arc::downgrade(&self.mounted);
+        move || {
+            if let Some(mounted) = mounted.upgrade() {
+                mounted.save_all();
+            }
+        }
+    }
+
     /// Answers a request on another thread, so that one waiting for a download
     /// does not hold up the rest.
     fn spawn(&self, answer: impl FnOnce(&Mounted) + Send + 'static) {
@@ -826,6 +1104,10 @@ impl YadiskFs {
             runtime.spawn_blocking(move || answer(&mounted));
         }
     }
+}
+
+fn is_writable(flags: OpenFlags) -> bool {
+    flags.0 & libc::O_ACCMODE != libc::O_RDONLY
 }
 
 macro_rules! finish {
@@ -909,8 +1191,13 @@ impl Filesystem for YadiskFs {
         self.spawn(move |fs| {
             let created = fs
                 .path(parent.into())
-                .and_then(|parent| child_path(&parent, &name))
-                .and_then(|path| fs.make_directory(&path));
+                .and_then(|parent| new_child_path(&parent, &name))
+                .and_then(|path| match u64::from(parent) {
+                    // Files would put deleted files there, and they would stay in
+                    // the cloud. Without it, they go to the trash of the cloud.
+                    ROOT_INODE if leaf_name(&path).starts_with(".Trash") => Err(Errno::EPERM),
+                    _ => fs.make_directory(&path),
+                });
             finish!(reply, created, attr => reply.entry(&TTL, &attr, Generation(0)));
         });
     }
@@ -951,7 +1238,7 @@ impl Filesystem for YadiskFs {
         self.spawn(move |fs| {
             let renamed = (|| {
                 let from = child_path(&fs.path(parent.into())?, &name)?;
-                let to = child_path(&fs.path(newparent.into())?, &newname)?;
+                let to = new_child_path(&fs.path(newparent.into())?, &newname)?;
                 fs.rename(&from, &to, flags)
             })();
             finish!(reply, renamed, _done => reply.ok());
@@ -961,11 +1248,12 @@ impl Filesystem for YadiskFs {
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         self.spawn(move |fs| {
             let ino = u64::from(ino);
-            let content = fs.open(ino);
+            let writable = is_writable(flags);
+            let content = fs.open(ino, writable);
             if flags.0 & libc::O_TRUNC != 0
                 && let Err(err) = fs.truncate(ino, &content, 0)
             {
-                let _ = fs.close(ino);
+                let _ = fs.close(ino, writable);
                 reply.error(err);
                 return;
             }
@@ -987,7 +1275,7 @@ impl Filesystem for YadiskFs {
         self.spawn(move |fs| {
             let created = fs
                 .path(parent.into())
-                .and_then(|parent| child_path(&parent, &name))
+                .and_then(|parent| new_child_path(&parent, &name))
                 .and_then(|path| fs.create(&path, flags & libc::O_EXCL != 0));
             finish!(reply, created, attr => reply.created(
                 &TTL,
@@ -1054,13 +1342,10 @@ impl Filesystem for YadiskFs {
         reply: ReplyEmpty,
     ) {
         self.spawn(move |fs| {
-            let synced = fs.content(ino.into()).map_or(Ok(()), |content| {
-                let content = lock(&content);
-                content
-                    .file
-                    .as_ref()
-                    .map_or(Ok(()), |file| file.sync_all().map_err(io_error))
-            });
+            let file = fs
+                .content(ino.into())
+                .and_then(|content| content.view().file);
+            let synced = file.map_or(Ok(()), |file| file.sync_all().map_err(io_error));
             finish!(reply, synced, _done => reply.ok());
         });
     }
@@ -1070,12 +1355,14 @@ impl Filesystem for YadiskFs {
         _req: &Request,
         ino: INodeNo,
         _fh: FileHandle,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.spawn(move |fs| finish!(reply, fs.close(ino.into()), _done => reply.ok()));
+        self.spawn(
+            move |fs| finish!(reply, fs.close(ino.into(), is_writable(flags)), _done => reply.ok()),
+        );
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
